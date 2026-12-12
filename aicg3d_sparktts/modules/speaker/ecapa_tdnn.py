@@ -17,6 +17,7 @@
 """ This implementation is adapted from github repo:
     https://github.com/lawlict/ECAPA-TDNN.
 """
+from __future__ import annotations
 
 import torch
 import torch.nn as nn

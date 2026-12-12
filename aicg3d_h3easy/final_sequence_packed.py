@@ -26,7 +26,8 @@ class MiniMaxH3FinalSequence:
     """The assembled film plus the exact H3 state used to create it."""
 
     video: Any
-    h3_bundle: base.MiniMaxH3Bundle
+    # 磁盘恢复合成时没有内存模型组合，允许为 None；高清节点检测到后跳过二采/修复/超分。
+    h3_bundle: Any = None
     model: Any = None
     sampler: Any = None
     sigmas: Any = None
@@ -81,6 +82,7 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
         cache_segment_count: int,
         cache_segment_indices: str,
         cache_segment_nodes: str,
+        cache_segment_directory: str = "",
         extra_pnginfo: Any,
     ) -> list[base.MiniMaxH3SequenceSegment]:
         if _is_cache_only(cache_only):
@@ -89,18 +91,14 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
             if not chain_key:
                 raise ValueError("抽卡缓存合成缺少段落链标识，请从连接好的最终合成节点重新运行")
             expected_count = int(cache_segment_count or 0)
-            chain = base._sequence_cache_read_chain(
+            chain, _missing, _recovery = base._sequence_resolve_partial_chain(
                 scope,
                 chain_key,
                 expected_count,
                 cache_segment_indices,
                 cache_segment_nodes,
+                cache_segment_directory,
             )
-            if expected_count > 0 and len(chain) != expected_count:
-                raise ValueError(
-                    f"抽卡缓存只找到 {len(chain)} 段，当前工作流需要 {expected_count} 段完整结果；"
-                    "请先完整运行一次所有段落，再进行单段抽卡和最终合成。"
-                )
             return chain
         if final_segment is None:
             raise ValueError("最终合成需要连接最后一段的 segment，或使用抽卡缓存合成模式")
@@ -117,6 +115,7 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
         cache_segment_count=0,
         cache_segment_indices="",
         cache_segment_nodes="",
+        cache_segment_directory="",
         extra_pnginfo=None,
         **kwargs,
     ):
@@ -128,14 +127,22 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
             cache_segment_count=cache_segment_count,
             cache_segment_indices=cache_segment_indices,
             cache_segment_nodes=cache_segment_nodes,
+            cache_segment_directory=cache_segment_directory,
             extra_pnginfo=extra_pnginfo,
         )
         if not chain:
             raise ValueError("最终合成没有找到可用的视频段落")
 
+        # 磁盘恢复链：整段来自落盘 MP4，没有内存 config / bundle，数据包允许留空，
+        # 高清节点检测到 bundle 为空后会跳过二采/修复/超分，直接输出拼接视频。
+        recovery = bool(chain) and all(getattr(item, "disk_path", "") for item in chain)
         config = chain[0].config
-        if not isinstance(config.bundle, base.MiniMaxH3Bundle):
-            raise ValueError("「视频段落」链里没有可用的 MiniMax H3 模型组合")
+        if recovery:
+            bundle = None
+        else:
+            if not isinstance(config.bundle, base.MiniMaxH3Bundle):
+                raise ValueError("「视频段落」链里没有可用的 MiniMax H3 模型组合")
+            bundle = config.bundle
 
         result = super().combine(
             final_segment=final_segment,
@@ -146,6 +153,7 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
             cache_segment_count=cache_segment_count,
             cache_segment_indices=cache_segment_indices,
             cache_segment_nodes=cache_segment_nodes,
+            cache_segment_directory=cache_segment_directory,
             extra_pnginfo=extra_pnginfo,
             **kwargs,
         )
@@ -155,10 +163,10 @@ class MiniMaxH3EasyFinalSequenceCombine(base.MiniMaxH3EasySequenceCombine):
 
         final_sequence = MiniMaxH3FinalSequence(
             video=video,
-            h3_bundle=config.bundle,
-            model=getattr(config, "model", None),
-            sampler=getattr(config, "sampler", None),
-            sigmas=getattr(config, "sigmas", None),
+            h3_bundle=bundle,
+            model=None if recovery else getattr(config, "model", None),
+            sampler=None if recovery else getattr(config, "sampler", None),
+            sigmas=None if recovery else getattr(config, "sigmas", None),
             saved_file=str(saved_file or ""),
             seam_report=str(seam_report or ""),
             cleanup_scope=base._sequence_runtime_scope(
@@ -317,6 +325,7 @@ class MiniMaxH3EasyFinalSequenceUpscale(MiniMaxH3EasyFinalSequenceCombine):
                 "cache_segment_indices": ("STRING", {"default": "", "hidden": True}),
                 "cache_segment_nodes": ("STRING", {"default": "", "hidden": True}),
                 "cache_chain_key": ("STRING", {"default": "", "hidden": True}),
+                "cache_segment_directory": ("STRING", {"default": "", "hidden": True}),
             },
             "hidden": {
                 "extra_pnginfo": "EXTRA_PNGINFO",
@@ -336,6 +345,7 @@ class MiniMaxH3EasyFinalSequenceUpscale(MiniMaxH3EasyFinalSequenceCombine):
         cache_segment_count=0,
         cache_segment_indices="",
         cache_segment_nodes="",
+        cache_segment_directory="",
         extra_pnginfo=None,
         **kwargs,
     ):
@@ -353,6 +363,7 @@ class MiniMaxH3EasyFinalSequenceUpscale(MiniMaxH3EasyFinalSequenceCombine):
             cache_segment_count=cache_segment_count,
             cache_segment_indices=cache_segment_indices,
             cache_segment_nodes=cache_segment_nodes,
+            cache_segment_directory=cache_segment_directory,
             extra_pnginfo=extra_pnginfo,
             _defer_segment_cleanup=True,
         )
@@ -360,6 +371,25 @@ class MiniMaxH3EasyFinalSequenceUpscale(MiniMaxH3EasyFinalSequenceCombine):
         final_sequence = combined_result[3]
         if not isinstance(final_sequence, MiniMaxH3FinalSequence):
             raise ValueError("最终合成没有生成可交给整片高清处理的成片数据")
+
+        # 磁盘恢复链没有 H3 模型组合：跳过二采/修复/超分，直接输出拼接视频。
+        if final_sequence.h3_bundle is None:
+            if final_sequence.saved_file:
+                _finalize_sequence_segment_cleanup(final_sequence)
+            report = (
+                "磁盘恢复合成：无 H3 模型组合，已跳过整片二采/画质修复/超分，"
+                "直接输出分段 MP4 拼接视频；需要高清成片请完整重跑一次段落链。"
+            )
+            return {
+                "ui": combined.get("ui", {}),
+                "result": (
+                    final_sequence.video,
+                    final_sequence.saved_file,
+                    final_sequence.seam_report,
+                    report,
+                ),
+            }
+
         base._release_render_resources(
             base.RENDER_CLEANUP_UNLOAD,
             reason="最终成片解码后、成片高清开始前",

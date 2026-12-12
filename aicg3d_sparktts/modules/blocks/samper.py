@@ -1,3 +1,4 @@
+from __future__ import annotations
 # Copyright (c) 2025 SparkAudio
 #               2025 Xinsheng Wang (w.xinshawn@gmail.com)
 #

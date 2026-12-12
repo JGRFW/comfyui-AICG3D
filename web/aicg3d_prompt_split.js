@@ -10,6 +10,7 @@
    ========================================================================== */
 
 import { app } from "../../scripts/app.js";
+import { refreshNodeLayout } from "./aicg3d-layout.js";
 
 const NODE_CLASS = "AICG3D_H3PromptSegmentSplit";
 const LEGACY_NODE_CLASS = "AICG3DPromptSegmentSplit";
@@ -308,9 +309,7 @@ function refreshPromptSplitWidgets(node) {
     } catch (err) {
         /* 某些前端把 widgets 暴露为只读字段。 */
     }
-    node._widgetSlotsDirty = true;
-    node.setDirtyCanvas?.(true, true);
-    app.graph?.setDirtyCanvas?.(true, true);
+    refreshNodeLayout(node);
 }
 
 function hidePromptSplitWidget(widget) {
@@ -497,17 +496,19 @@ function linkField(link, id, index) {
     return link.id ?? id;
 }
 
-/* 本节点唯一那根输出线接到的「视频段落」＝ 从这一段开始往下填。 */
+/* 「段1提示词」或「全部分段」任一输出接到的「视频段落」＝ 从这一段开始往下填。 */
 function anchorSegmentNode(node, graph) {
-    const out = node?.outputs?.[0];
-    if (!out || !out.links) return null;
-    for (const linkId of out.links) {
-        const link = getLink(graph, linkId);
-        if (!link) continue;
-        const targetId = linkField(link, linkId, 3);
-        const target = graph.getNodeById?.(targetId)
-            || (graph._nodes || []).find((item) => item.id === targetId);
-        if (isSequenceSegment(target)) return target;
+    const outputs = node?.outputs || [];
+    for (const out of outputs) {
+        if (!out || !out.links) continue;
+        for (const linkId of out.links) {
+            const link = getLink(graph, linkId);
+            if (!link) continue;
+            const targetId = linkField(link, linkId, 3);
+            const target = graph.getNodeById?.(targetId)
+                || (graph._nodes || []).find((item) => item.id === targetId);
+            if (isSequenceSegment(target)) return target;
+        }
     }
     return null;
 }

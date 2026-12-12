@@ -100,6 +100,7 @@ def test_combined_final_node_has_one_segment_input_and_all_hd_controls() -> None
         "cache_segment_indices",
         "cache_segment_nodes",
         "cache_chain_key",
+        "cache_segment_directory",
     }
     assert node.RETURN_NAMES == (
         "video",

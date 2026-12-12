@@ -11,3 +11,7 @@ venv/
 .vscode/
 *.orig
 *.rej
+backups/
+locales/*/nodeDefs.json.tmp
+# 本地保留、不再入库的社区提示词模板库（授权问题见 THIRD_PARTY_NOTICES.md 第5节）
+prompt_presets/

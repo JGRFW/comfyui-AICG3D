@@ -12,17 +12,30 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import struct
+import time
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Any
 
 import folder_paths
 from aiohttp import web
 
+import aicg3d.diagnostics as diagnostics
 import aicg3d.prompt_guides as guide_lib
 import aicg3d.skills as skill_lib
 from aicg3d_sparktts.model_status import spark_model_status
+
+
+def _conflicting_plugins() -> list[str]:
+    """同名插件冲突列表；探测本身失败不应影响 meta 接口。"""
+    try:
+        import aicg3d.compat as compat
+
+        return list(compat.conflicting_plugins())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _project_version() -> str:
@@ -148,7 +161,33 @@ def web_quote(value: str) -> str:
     return quote(str(value), safe="")
 
 
-def list_loras() -> list[dict[str, Any]]:
+# 素材库/ LoRA 列表都是全目录扫描：素材上千、LoRA 上百时每次打开节点都扫一遍会明显卡。
+# 用一个短 TTL 缓存兜住（30 秒内复用），并在 ?refresh=1 时强制重扫。
+_LIST_CACHE: dict[Any, tuple[float, list[dict[str, Any]]]] = {}
+_LIST_TTL_SECONDS = 30.0
+
+
+def _cached_list(key: Any, producer) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    hit = _LIST_CACHE.get(key)
+    if hit and now - hit[0] < _LIST_TTL_SECONDS:
+        return hit[1]
+    value = producer()
+    _LIST_CACHE[key] = (now, value)
+    return value
+
+
+def invalidate_list_caches() -> None:
+    _LIST_CACHE.clear()
+
+
+def list_loras(force: bool = False) -> list[dict[str, Any]]:
+    if force:
+        _LIST_CACHE.pop("loras", None)
+    return _cached_list("loras", _scan_loras)
+
+
+def _scan_loras() -> list[dict[str, Any]]:
     entries = []
     for name in folder_paths.get_filename_list("loras"):
         try:
@@ -186,10 +225,15 @@ def lora_preview_path(name: str) -> str:
 
 
 def list_media(kind: str = "", limit: int = 400) -> list[dict[str, Any]]:
+    max_entries = max(1, min(4000, int(limit)))
+    cached = _cached_list(("media", kind.lower(), max_entries), lambda: _scan_media(kind, max_entries))
+    return cached
+
+
+def _scan_media(kind: str = "", max_entries: int = 400) -> list[dict[str, Any]]:
     root = folder_paths.get_input_directory()
     wanted = MEDIA_KINDS.get(kind.lower())
     entries: list[dict[str, Any]] = []
-    max_entries = max(1, min(4000, int(limit)))
     for current, _dirs, names in os.walk(root):
         if len(entries) >= max_entries:
             break
@@ -647,11 +691,17 @@ def register_routes() -> bool:
             "repository": REPOSITORY_URL,
             "search_aliases": SEARCH_ALIASES,
             "version": VERSION,
+            "python": platform.python_version(),
             "skills": len(skill_lib.discover()),
             "presets": len(skill_lib.discover_presets()),
             "prompt_guides": len(guide_lib.items()),
             "loras": len(folder_paths.get_filename_list("loras")),
             "sparktts": spark_model_status(),
+            # 加载诊断：有子模块失败时前端会弹一次提示，用户不必翻控制台。
+            "load_errors": [item.get("section", "") for item in diagnostics.LOAD_ERRORS],
+            "load_error_detail": diagnostics.report_text() if diagnostics.LOAD_ERRORS else "",
+            "loaded_sections": list(diagnostics.LOADED_SECTIONS),
+            "conflicts": _conflicting_plugins(),
         })
 
     @routes.get("/aicg3d/api/prompt-guides")
@@ -689,8 +739,9 @@ def register_routes() -> bool:
         return web.json_response(payload)
 
     @routes.get("/aicg3d/api/loras")
-    async def aicg3d_loras(_request):
-        return web.json_response({"loras": list_loras()})
+    async def aicg3d_loras(request):
+        force = str(request.query.get("refresh", "")).lower() in {"1", "true", "yes"}
+        return web.json_response({"loras": list_loras(force=force)})
 
     @routes.get("/aicg3d/api/lora/preview")
     async def aicg3d_lora_preview(request):
@@ -705,6 +756,8 @@ def register_routes() -> bool:
             limit = int(request.query.get("limit", 400))
         except ValueError:
             limit = 400
+        if str(request.query.get("refresh", "")).lower() in {"1", "true", "yes"}:
+            invalidate_list_caches()
         return web.json_response({
             "files": list_media(request.query.get("kind", ""), limit),
         })

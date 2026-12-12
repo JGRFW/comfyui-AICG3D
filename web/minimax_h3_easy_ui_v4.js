@@ -88,6 +88,7 @@ const sequenceCacheOnlyCounts = new Map();
 const sequenceCacheOnlyIndices = new Map();
 const sequenceCacheOnlySegmentIds = new Map();
 const sequenceCacheOnlyChainKeys = new Map();
+const sequenceCacheOnlySegmentDirs = new Map();
 const PROMPT_OPTIMIZER_SETTINGS_ENDPOINT = "/aicg3d/h3easy/prompt-optimizer/settings";
 const PROMPT_OPTIMIZER_LOCAL_MODELS_ENDPOINT = "/aicg3d/h3easy/prompt-optimizer/local-models";
 const PROMPT_OPTIMIZER_ENGINE_API = "api";
@@ -242,6 +243,9 @@ const TEXT = {
     finalUpscaleRelayVae: ZH_BROWSER ? "RelayVSR Flash VAE" : "RelayVSR Flash VAE",
     finalUpscaleRelayDetail: ZH_BROWSER ? "RelayVSR 细节强度" : "RelayVSR detail",
     finalUpscaleRelayExposureLock: ZH_BROWSER ? "RelayVSR 曝光锁定" : "RelayVSR exposure lock",
+    customSigmasEnabled: ZH_BROWSER ? "自定义 Sigmas" : "Custom sigmas",
+    customSigmasString: ZH_BROWSER ? "升格码（Sigmas 序列）" : "Sigma values",
+    customSigmasSteps: ZH_BROWSER ? "Sigmas 步数" : "Sigma steps",
     finalUpscaleRefinerLora: ZH_BROWSER ? "二采精修 LoRA" : "Second-pass refiner LoRA",
     finalUpscaleAdvancedSettings: ZH_BROWSER ? "展开高级设置" : "Show advanced settings",
     finalSequenceFullAuto: ZH_BROWSER ? "全自动" : "Automatic",
@@ -1615,6 +1619,9 @@ function localizeNodeInstance(node) {
             relay_vsr_vae: TEXT.finalUpscaleRelayVae,
             relay_vsr_detail: TEXT.finalUpscaleRelayDetail,
             relay_lock_source_exposure: TEXT.finalUpscaleRelayExposureLock,
+            custom_sigmas_enabled: TEXT.customSigmasEnabled,
+            custom_sigmas_string: TEXT.customSigmasString,
+            custom_sigmas_steps: TEXT.customSigmasSteps,
             second_pass_seed: TEXT.pass2SeedLabel,
             second_pass_denoise: TEXT.pass2DenoiseLabel,
             tiled_sampling: TEXT.pass2TiledLabel,
@@ -2657,6 +2664,18 @@ function setNativeLinkTargetSlot(link, index) {
     if ("targetSlot" in link) {
         changed = changed || Number(link.targetSlot) !== next;
         link.targetSlot = next;
+    }
+    return changed;
+}
+
+function setNativeLinkOriginSlot(link, index) {
+    if (!link || !Number.isFinite(Number(index))) return false;
+    const next = Number(index);
+    let changed = Number(link.origin_slot) !== next;
+    link.origin_slot = next;
+    if ("originSlot" in link) {
+        changed = changed || Number(link.originSlot) !== next;
+        link.originSlot = next;
     }
     return changed;
 }
@@ -3793,12 +3812,14 @@ function patchGraphToPrompt() {
                         sequenceCacheOnlySegmentIds.get(String(node.id)) || [],
                     );
                     sequencePromptNode.inputs.cache_chain_key = String(sequenceCacheOnlyChainKeys.get(String(node.id)) || "");
+                    sequencePromptNode.inputs.cache_segment_directory = String(sequenceCacheOnlySegmentDirs.get(String(node.id)) || "");
                 } else {
                     sequencePromptNode.inputs.cache_only = false;
                     delete sequencePromptNode.inputs.cache_segment_count;
                     delete sequencePromptNode.inputs.cache_segment_indices;
                     delete sequencePromptNode.inputs.cache_segment_nodes;
                     delete sequencePromptNode.inputs.cache_chain_key;
+                    delete sequencePromptNode.inputs.cache_segment_directory;
                 }
             }
             // Segment Refine has its own inputs and is intentionally excluded
@@ -6587,7 +6608,15 @@ function syncAdvancedRenderSecondPassWidgets(node, { adjustHeight = true } = {})
         setConditionalWidgetVisible(node, getWidget(node, "relay_vsr_detail"), relayEnabled, { adjustHeight }),
         setConditionalWidgetVisible(node, getWidget(node, "relay_lock_source_exposure"), relayEnabled, { adjustHeight }),
     ].some(Boolean);
-    if (changed || relayChanged) {
+    // 内置自定义 Sigmas：开关本身常驻一行，升格码文本框和步数跟着开关折叠，
+    // 这样不输入的时候只占一行，不把节点撑长。
+    const customSigmasEnabled = asBoolean(getWidgetValue(node, "custom_sigmas_enabled", false));
+    const customSigmasChanged = [
+        setConditionalWidgetVisible(node, getWidget(node, "custom_sigmas_enabled"), true, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "custom_sigmas_string"), customSigmasEnabled, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "custom_sigmas_steps"), customSigmasEnabled, { adjustHeight }),
+    ].some(Boolean);
+    if (changed || relayChanged || customSigmasChanged) {
         refreshVueNodeWidgets(node);
         node._widgetSlotsDirty = true;
         node.setDirtyCanvas?.(true, true);
@@ -9950,6 +9979,7 @@ const SEQUENCE_GLOBAL_WIDGET_LABELS = {
     keep_full: "保完整（工作台）",
     segment_output_directory: "分段视频保存路径",
     segment_cleanup_policy: "合成后清理分段",
+    soundtrack_override: "共享音轨贴轨",
     // 提示词优化的模型设置只在「全局设置」上留一个入口：段落提示词框里的 ✦ 用的就是这份设置。
     prompt_optimizer_settings: `${TEXT.promptOptimizerSettings} · ${PROMPT_OPTIMIZER_UI_BUILD}`,
 };
@@ -11171,6 +11201,48 @@ function installNode(nodeType, nodeData) {
             : "__h3EasyNodeInstalled";
     if (nodeType.prototype[installedMarker]) return;
     nodeType.prototype[installedMarker] = true;
+
+    // 旧工作流按 [model, h3_context] 保存输出槽位；后端定义已对调成 [h3_context, model]，
+    // 载入时把本节点出站连线的 origin_slot 按 0↔1 迁移到新下标。
+    nodeType.__h3MigrateLegacyModelContextLinkSlots = (node) => {
+        if (!node?.__h3ModelContextLinkSlotsNeedMigration) return;
+        const graph = node.graph || app.graph;
+        const slotMap = node.__h3ModelContextSlotMap || { 0: 1, 1: 0 };
+        const rawLinks = graph?.links;
+        const entries = Array.isArray(rawLinks)
+            ? rawLinks
+            : rawLinks instanceof Map
+                ? [...rawLinks.values()]
+                : rawLinks && typeof rawLinks === "object" ? Object.values(rawLinks) : [];
+        let changed = false;
+        for (const link of entries) {
+            if (!link) continue;
+            const originId = Number(Array.isArray(link)
+                ? link[1]
+                : link.origin_id ?? link.originId ?? link.from_id ?? link.fromId);
+            if (originId !== Number(node.id)) continue;
+            const originSlot = Number(Array.isArray(link)
+                ? link[2]
+                : link.origin_slot ?? link.originSlot ?? link.from_slot ?? link.fromSlot);
+            if (!Object.prototype.hasOwnProperty.call(slotMap, originSlot)) continue;
+            const nextSlot = Number(slotMap[originSlot]);
+            if (!Number.isInteger(nextSlot) || nextSlot === originSlot) continue;
+            if (Array.isArray(link)) {
+                link[2] = nextSlot;
+            } else {
+                setNativeLinkOriginSlot(link, nextSlot);
+            }
+            changed = true;
+        }
+        delete node.__h3ModelContextLinkSlotsNeedMigration;
+        delete node.__h3ModelContextSlotMap;
+        if (changed) {
+            node.setDirtyCanvas?.(true, true);
+            graph?.setDirtyCanvas?.(true, true);
+            graph?.change?.();
+        }
+    };
+
     const originalCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function onNodeCreatedH3Easy() {
         const result = originalCreated?.apply(this, arguments);
@@ -11354,6 +11426,16 @@ function installNode(nodeType, nodeData) {
         const configuredSize = Array.isArray(info?.size) && info.size.length >= 2
             ? [Number(info.size[0]), Number(info.size[1])]
             : null;
+        // 旧工作流输出元数据顺序为 [model, h3_context]；后端已对调成 [h3_context, model]，
+        // 在原始 configure 按下标配对前先把保存的输出元数据重排到新顺序，并登记连线槽位迁移。
+        const legacyModelContextOrder = Array.isArray(info?.outputs) && info.outputs.length >= 2
+            && String(info.outputs[0]?.name || "").toLowerCase() === "model"
+            && String(info.outputs[1]?.name || "").toLowerCase() === "h3_context";
+        if (legacyModelContextOrder) {
+            [info.outputs[0], info.outputs[1]] = [info.outputs[1], info.outputs[0]];
+            this.__h3ModelContextSlotMap = { 0: 1, 1: 0 };
+            this.__h3ModelContextLinkSlotsNeedMigration = true;
+        }
         const result = originalConfigure?.apply(this, arguments);
         if (configuredSize && configuredSize.every(Number.isFinite)) {
             // Adding/replacing the DOM prompt editor may make ComfyUI expand
@@ -13792,6 +13874,7 @@ function installRenderProgressListener() {
         if (node) reserveRenderProgressSpace(node);
         invalidateRenderCanvas(key, node);
         ensureRenderProgressTicker();
+        ensureCustomSigmasLampTicker();
     });
 }
 
@@ -13920,6 +14003,153 @@ function drawRenderProgress(node, ctx) {
     ctx.fillText(detail, width / 2, barTop + barHeight + 9);
     ctx.restore();
 }
+/* ---- 自定义 Sigmas 的小呼吸灯 --------------------------------------------
+   折叠之后「里面到底有没有升格码」看不出来，所以在开关那一行贴一颗小绿灯：
+   没填 = 不亮（只留一个淡灰环）；填了 = 常亮；填了且开关开着、正在采样 = 慢慢呼吸。
+   灯画在开关旁边，不新增任何一行高度。 */
+const CUSTOM_SIGMAS_LAMP_INTERVAL = 50; // ≈20fps，只在该节点采样时跑
+const CUSTOM_SIGMAS_LAMP_PERIOD = 2600; // 呼吸一个来回的毫秒数
+let customSigmasLampRaf = 0;
+let customSigmasLampFrameAt = 0;
+
+function widgetIsVisuallyHidden(widget) {
+    return Boolean(widget) && (
+        widget.type === "hidden"
+        || widget.hidden === true
+        || widget.options?.hidden === true
+        || widget._state?.type === "hidden"
+        || widget._state?.hidden === true
+        || widget._state?.options?.hidden === true
+    );
+}
+
+/* LiteGraph 在画完 widget 后会把行首写进 last_y；拿不到时按可见行高累加兜底。 */
+function widgetRowTop(node, widget) {
+    const lastY = Number(widget?.last_y);
+    if (Number.isFinite(lastY) && lastY > 0) return lastY;
+    const titleHeight = Number(globalThis.LiteGraph?.NODE_TITLE_HEIGHT) || 30;
+    let y = Number(node?.widgets_start_y) > 0 ? Number(node.widgets_start_y) : titleHeight + 4;
+    for (const item of node?.widgets || []) {
+        if (item === widget) return y;
+        if (widgetIsVisuallyHidden(item)) continue;
+        y += getConditionalWidgetHeight(node, item);
+    }
+    return y;
+}
+
+function customSigmasLampAnchor(node, ctx, widget, width) {
+    const height = getConditionalWidgetHeight(node, widget);
+    const top = widgetRowTop(node, widget);
+    let labelWidth = 0;
+    try {
+        const size = Number(globalThis.LiteGraph?.NODE_TEXT_SIZE) || 14;
+        const family = globalThis.LiteGraph?.NODE_FONT || "Arial";
+        ctx.save();
+        ctx.font = `${size}px ${family}`;
+        labelWidth = ctx.measureText(String(widget?.label || widget?.name || "")).width;
+        ctx.restore();
+    } catch { /* 量不出来就退回靠右一点的位置 */ }
+    const fallback = Math.max(70, width - 96);
+    const x = labelWidth > 0 ? Math.min(fallback, 14 + labelWidth + 8) : fallback;
+    return { x, y: top + height / 2 };
+}
+
+function customSigmasLampState(node) {
+    const widget = getWidget(node, "custom_sigmas_enabled");
+    if (!widget) return null;
+    const text = String(getWidgetValue(node, "custom_sigmas_string", "") || "").trim();
+    const key = renderProgressNodeId(node);
+    const progress = key ? RENDER_PROGRESS_STATE.get(key) : null;
+    return {
+        widget,
+        hasCode: text.length > 0,
+        enabled: asBoolean(getWidgetValue(node, "custom_sigmas_enabled", false), false),
+        running: Boolean(progress && !progress.done),
+    };
+}
+
+function drawCustomSigmasLamp(node, ctx) {
+    if (!ctx || typeof ctx.arc !== "function") return;
+    const state = customSigmasLampState(node);
+    if (!state) return;
+    const width = Number(node?.size?.[0]) || 0;
+    if (width < 120) return;
+    const { x, y } = customSigmasLampAnchor(node, ctx, state.widget, width);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || y <= 0) return;
+
+    const breathing = state.hasCode && state.enabled && state.running;
+    const phase = breathing
+        ? 0.5 - 0.5 * Math.cos((Date.now() % CUSTOM_SIGMAS_LAMP_PERIOD) / CUSTOM_SIGMAS_LAMP_PERIOD * Math.PI * 2)
+        : 0;
+    const color = state.hasCode ? "56, 217, 143" : "140, 148, 160";
+    const alpha = !state.hasCode ? 0.16 : breathing ? 0.45 + 0.55 * phase : 0.88;
+    const radius = 3;
+    const glow = !state.hasCode ? 0 : breathing ? 3.2 + 3.2 * phase : 2.6;
+
+    ctx.save();
+    if (glow > 0) {
+        const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius + glow);
+        gradient.addColorStop(0, `rgba(${color}, ${(alpha * 0.55).toFixed(3)})`);
+        gradient.addColorStop(1, `rgba(${color}, 0)`);
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(x, y, radius + glow, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    if (state.hasCode) {
+        ctx.fillStyle = `rgba(${color}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+    } else {
+        // 没有升格码：只留一个淡环，看得出有这么一颗灯，但明确是灭的。
+        ctx.strokeStyle = `rgba(${color}, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+function customSigmasLampGraphs() {
+    return renderProgressGraphs();
+}
+
+function customSigmasLampNeedsAnimation() {
+    for (const graph of customSigmasLampGraphs()) {
+        for (const node of graph?._nodes || []) {
+            if (!nodeMatchesClass(node, RENDER_ACCEL_CLASS, TEXT.renderAccelTitle, "__h3RenderNodeInstalled")) continue;
+            const state = customSigmasLampState(node);
+            if (state?.hasCode && state.enabled && state.running) return true;
+        }
+    }
+    return false;
+}
+
+function customSigmasLampAnimation() {
+    customSigmasLampRaf = 0;
+    if (!customSigmasLampNeedsAnimation()) return;
+    const now = Date.now();
+    if (now - customSigmasLampFrameAt >= CUSTOM_SIGMAS_LAMP_INTERVAL) {
+        customSigmasLampFrameAt = now;
+        for (const graph of customSigmasLampGraphs()) {
+            for (const node of graph?._nodes || []) {
+                if (!nodeMatchesClass(node, RENDER_ACCEL_CLASS, TEXT.renderAccelTitle, "__h3RenderNodeInstalled")) continue;
+                node.setDirtyCanvas?.(false, true);
+            }
+        }
+    }
+    customSigmasLampRaf = requestAnimationFrame(customSigmasLampAnimation);
+}
+
+/* 进度事件一到就检查：该节点开始采样就开灯，跑完自动停，空闲时不占 CPU。 */
+function ensureCustomSigmasLampTicker() {
+    if (customSigmasLampRaf || typeof requestAnimationFrame !== "function") return;
+    if (!customSigmasLampNeedsAnimation()) return;
+    customSigmasLampRaf = requestAnimationFrame(customSigmasLampAnimation);
+}
+
 function installRenderNode(nodeType, nodeData) {
     const migratePass2PreviewWidgetOrder = (info) => {
         const values = info?.widgets_values;
@@ -14206,8 +14436,14 @@ function installRenderNode(nodeType, nodeData) {
         const preview = getWidget(node, "sample_preview");
         const relayWidgets = relayNames.map((name) => getWidget(node, name)).filter(Boolean);
         const refiner = getWidget(node, "digital_human_refiner_lora");
+        // 内置自定义 Sigmas 紧跟在 RelayVSR 之后、采样预览之前：关着时只剩一个开关行。
+        const customSigmasWidgets = [
+            "custom_sigmas_enabled",
+            "custom_sigmas_string",
+            "custom_sigmas_steps",
+        ].map((name) => getWidget(node, name)).filter(Boolean);
         if (preview && refiner && relayWidgets.length === relayNames.length) {
-            const tailWidgets = [refiner, ...relayWidgets, preview];
+            const tailWidgets = [refiner, ...relayWidgets, ...customSigmasWidgets, preview];
             for (const list of lists) {
                 if (!tailWidgets.every((widget) => list.includes(widget))) continue;
                 const firstTailIndex = Math.min(...tailWidgets.map((widget) => list.indexOf(widget)));
@@ -14348,8 +14584,30 @@ function installRenderNode(nodeType, nodeData) {
                     node.setDirtyCanvas?.(true, true);
                 };
             }
-            const advancedInputsWidget = isRenderAccel ? getWidget(node, "show_advanced_inputs") : null;
-            if (advancedInputsWidget && !advancedInputsWidget.__h3AdvancedInputsBound) {
+            const customSigmasWidget = getWidget(node, "custom_sigmas_enabled");
+            if (customSigmasWidget && !customSigmasWidget.__h3CustomSigmasBound) {
+                customSigmasWidget.__h3CustomSigmasBound = true;
+                const originalCallback = customSigmasWidget.callback;
+                customSigmasWidget.callback = (value) => {
+                    originalCallback?.call(customSigmasWidget, value);
+                    syncAdvancedRenderSecondPassWidgets(node);
+                    node.setDirtyCanvas?.(true, true);
+                };
+            }
+            // 文本框一改就重画：小绿灯要立刻从「灭」切成「常亮」。
+            const customSigmasTextWidget = getWidget(node, "custom_sigmas_string");
+            if (customSigmasTextWidget && !customSigmasTextWidget.__h3CustomSigmasLampBound) {
+                customSigmasTextWidget.__h3CustomSigmasLampBound = true;
+                const originalTextCallback = customSigmasTextWidget.callback;
+                const repaintLamp = () => node.setDirtyCanvas?.(true, true);
+                customSigmasTextWidget.callback = (value, ...rest) => {
+                    originalTextCallback?.call(customSigmasTextWidget, value, ...rest);
+                    repaintLamp();
+                };
+                const textInputEl = customSigmasTextWidget.inputEl || customSigmasTextWidget.element;
+                textInputEl?.addEventListener?.("input", repaintLamp);
+            }
+            const advancedInputsWidget = isRenderAccel ? getWidget(node, "show_advanced_inputs") : null;            if (advancedInputsWidget && !advancedInputsWidget.__h3AdvancedInputsBound) {
                 advancedInputsWidget.__h3AdvancedInputsBound = true;
                 const originalCallback = advancedInputsWidget.callback;
                 advancedInputsWidget.callback = (value) => {
@@ -14424,6 +14682,8 @@ function installRenderNode(nodeType, nodeData) {
     nodeType.prototype.onDrawForeground = function onDrawForegroundH3Render(ctx) {
         const result = originalDraw?.apply(this, arguments);
         drawRenderProgress(this, ctx);
+        // 自定义 Sigmas 的小呼吸灯贴在开关那一行，不加高节点。
+        if (isRenderAccel) drawCustomSigmasLamp(this, ctx);
         return result;
     };
     const originalRemoved = nodeType.prototype.onRemoved;
@@ -14479,6 +14739,8 @@ app.registerExtension({
             node.__h3MigrateLegacyPass1LinkSlots?.();
         } else if (className === RENDER_PASS2_CLASS) {
             node.__h3MigrateLegacyPass2LinkSlots?.();
+        } else if ([NODE_CLASS, CONTEXT_SEGMENTS_CLASS, SELECTED_VIDEO_CONTEXT_CLASS].includes(className)) {
+            node.__h3MigrateLegacyModelContextLinkSlots?.();
         }
     },
 });
@@ -15126,6 +15388,12 @@ function applySequenceCacheOnlyTargets(targets) {
     sequenceCacheOnlyCounts.clear();
     sequenceCacheOnlyIndices.clear();
     sequenceCacheOnlySegmentIds.clear();
+    sequenceCacheOnlySegmentDirs.clear();
+    const graph = app.graph;
+    const globalNode = (graph?._nodes || graph?.nodes || []).find(isSequenceGlobalNode);
+    const segmentDir = globalNode
+        ? String(getWidgetValue(globalNode, "segment_output_directory", ""))
+        : "";
     for (const item of targets) {
         const id = String(item.node.id);
         cacheOnlyIds.push(id);
@@ -15134,6 +15402,7 @@ function applySequenceCacheOnlyTargets(targets) {
         sequenceCacheOnlyCounts.set(id, item.segmentCount);
         sequenceCacheOnlyIndices.set(id, item.segmentIndices);
         sequenceCacheOnlySegmentIds.set(id, item.segmentNodeIds);
+        sequenceCacheOnlySegmentDirs.set(id, segmentDir);
     }
     return cacheOnlyIds;
 }
@@ -15145,6 +15414,7 @@ function clearSequenceCacheOnlyTargets(ids = []) {
         sequenceCacheOnlyCounts.delete(String(id));
         sequenceCacheOnlyIndices.delete(String(id));
         sequenceCacheOnlySegmentIds.delete(String(id));
+        sequenceCacheOnlySegmentDirs.delete(String(id));
     }
 }
 

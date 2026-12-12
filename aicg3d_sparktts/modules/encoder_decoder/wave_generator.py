@@ -1,3 +1,4 @@
+from __future__ import annotations
 # Copyright (c) 2024 Xinsheng Wang (w.xinshawn@gmail.com)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");

@@ -18,8 +18,9 @@
     开启「顺序写入种子」后，会用一个起点按段落顺序填写 seed，并固定每段的生成后种子控制。
 
 2. 图内走线（走 API / 队列也一样认）
-   本节点只有一路输出「段1提示词」，接到第 1 个「视频段落」的 prompt 输入即可；
-   接在哪一段都行，会自动回到那条链的第 1 段再往下排。其余段落仍然靠按钮铺开。
+   「段1提示词」接到第 1 个「视频段落」的 prompt 输入即可，只影响第 1 段。
+   「全部分段」接到任意「视频段落」的 prompt_segments 输入后，第 N 段自动取第 N 条提示词
+   （秒数按「秒数模式」给），整条链不用再靠按钮铺开。
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ import re
 
 # 一次最多解析并填入多少段。段落节点够多就能一直往后加，这里只留个安全上限。
 MAX_SEGMENTS = 64
+
+#: 整篇分段结果的走线类型：接进「视频段落」后，每段按自己的序号各取一段。
+PROMPT_SEGMENTS_TYPE = "AICG3D_PROMPT_SEGMENTS"
 
 MODE_AUTO = "自动识别"
 MODE_HEADER = "第N段标记"
@@ -347,6 +351,56 @@ def compose_global_prompt(global_text, segment_text) -> str:
     return f"{global_value}\n\n{segment_value}"
 
 
+class AICG3DPromptSegments:
+    """整篇分段结果：按序号取出某一段的提示词与秒数。
+
+    由「AICG3D 分段提示词解析」的「全部分段」输出，接到「视频段落」的
+    ``prompt_segments`` 之后，第 N 段就用第 N 条，不再只吃第 1 段。
+
+    这里用普通类而不是 dataclass：有些加载器会按文件路径临时 exec 本模块，
+    dataclass 装饰器在这种环境下拿不到 ``sys.modules[模块名]`` 会直接报错。
+    """
+
+    __slots__ = ("items", "seconds_mode", "default_seconds", "source_total")
+
+    def __init__(
+        self,
+        items=None,
+        seconds_mode: str = SECONDS_FROM_TEXT,
+        default_seconds: float = DEFAULT_SECONDS,
+        source_total: int = 0,
+    ):
+        self.items = list(items or [])
+        self.seconds_mode = str(seconds_mode or SECONDS_FROM_TEXT)
+        self.default_seconds = float(default_seconds or DEFAULT_SECONDS)
+        self.source_total = int(source_total or 0)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __repr__(self) -> str:
+        return f"AICG3DPromptSegments({len(self.items)} 段, {self.seconds_mode})"
+
+    def text_for(self, index: int):
+        """第 ``index`` 段（从 1 开始）的提示词；越界返回 None。"""
+        position = int(index or 0)
+        if 1 <= position <= len(self.items):
+            return self.items[position - 1][0]
+        return None
+
+    def seconds_for(self, index: int):
+        """第 ``index`` 段该用的秒数；返回 None 表示不改动节点上的秒数。"""
+        mode = str(self.seconds_mode or "").strip()
+        if mode == SECONDS_KEEP:
+            return None
+        if mode == SECONDS_FIXED:
+            return float(self.default_seconds)
+        position = int(index or 0)
+        if 1 <= position <= len(self.items):
+            return float(self.items[position - 1][1])
+        return None
+
+
 class AICG3DPromptSegmentSplit:
     """分段提示词解析：一段文本进，每段提示词分别出。"""
 
@@ -354,9 +408,10 @@ class AICG3DPromptSegmentSplit:
     FUNCTION = "run"
     OUTPUT_NODE = False
 
-    # 只留一路输出：接不接都行，接了就是「第一段走线、其余段落一键填」。
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("段1提示词",)
+    # 第一路保留「段1提示词」兼容旧工作流；第二路是整篇分段结果，
+    # 接到「视频段落」的 prompt_segments 后，每段按自己的序号取对应那段。
+    RETURN_TYPES = ("STRING", PROMPT_SEGMENTS_TYPE)
+    RETURN_NAMES = ("段1提示词", "全部分段")
     DESCRIPTION = (
         "把一整篇分段剧本（第1段 / 第2段）自动拆开，再一段一段填进画布上的「视频段落」节点。"
         "节点上的「一键填入全部视频段落」按钮会把结果直接写进画布上每个「MiniMax H3 Aicg 视频段落」节点，"
@@ -365,7 +420,8 @@ class AICG3DPromptSegmentSplit:
         "批量写入只在你点击「一键填入全部视频段落」时执行，不会自动读取系统剪贴板。"
         "开启「顺序写入种子」后，提示词、秒数和种子会按段落顺序一起填写；"
         "第1段使用起点种子，后续每段依次 +1，并自动固定生成后不再随机变换。"
-        "唯一那根「段1提示词」输出接不接都不影响按钮；接上就相当于第一段走线、后面几段照旧一键填。"
+        "「全部分段」接到「视频段落」的 prompt_segments 后，第 N 段自动取第 N 条提示词，"
+        "走线和队列也能整篇铺开；「段1提示词」保留给只接第 1 段的旧工作流。"
     )
 
     @classmethod
@@ -422,7 +478,10 @@ class AICG3DPromptSegmentSplit:
                     list(SECONDS_MODES),
                     {
                         "default": SECONDS_FROM_TEXT,
-                        "tooltip": "一键填入时秒数怎么写：跟随文本标注 / 全部用固定值 / 完全不碰秒数。",
+                        "tooltip": (
+                            "秒数怎么写：跟随文本标注（每段用标题里的秒数）/ 全部用固定值 / 完全不碰秒数。"
+                            "一键填入和「全部分段」走线都按这一项算。"
+                        ),
                     },
                 ),
                 "default_seconds": (
@@ -431,21 +490,33 @@ class AICG3DPromptSegmentSplit:
                 ),
                 "auto_fill": (
                     "BOOLEAN",
-                    {"default": True, "tooltip": "开 = 改动上面的文本后，自动重填画布上的每个「视频段落」节点。"},
+                    {
+                        "default": True,
+                        "tooltip": "仅界面按钮生效：开 = 改动上面的文本后，自动重填画布上的每个「视频段落」节点；走线时不读这一项。",
+                    },
                 ),
                 "randomize_seed": (
                     "BOOLEAN",
                     {
                         "default": True,
                         "tooltip": (
-                            "一键填入时按段落顺序写入连续种子：第1段使用起点种子，第2段+1，依次递增，"
-                            "并把每段的生成后控制固定为 fixed。关闭则不修改原有种子。"
+                            "仅界面按钮生效：一键填入时按段落顺序写入连续种子（第1段用起点种子，第2段+1…），"
+                            "并把每段生成后控制固定为 fixed；走线（API）时不读这一项。"
                         ),
                     },
                 ),
                 "max_segments": (
                     "INT",
-                    {"default": MAX_SEGMENTS, "min": 1, "max": MAX_SEGMENTS, "step": 1},
+                    {
+                        "default": MAX_SEGMENTS,
+                        "min": 1,
+                        "max": MAX_SEGMENTS,
+                        "step": 1,
+                        "tooltip": (
+                            "解析上限：一键填入和「全部分段」输出最多用前 N 段（总上限 {} 段）。"
+                            "超出部分不会截断你的原文，只是不填进画布、不送到「全部分段」输出。"
+                        ).format(MAX_SEGMENTS),
+                    },
                 ),
                 # 放在最后一位：旧工作流的位置参数不会被新控件顶错行。
                 "seed_start": (
@@ -456,8 +527,8 @@ class AICG3DPromptSegmentSplit:
                         "max": 4294967294,
                         "step": 1,
                         "tooltip": (
-                            "顺序写入种子的起点：开启后第1段用这个数，第2段+1，依次递增；"
-                            "填0 = 每次一键填入随机选一个起点。"
+                            "仅界面按钮生效：顺序写入种子的起点，第1段用这个数，第2段+1，依次递增；"
+                            "填 0 = 每次一键填入随机选一个起点。走线时不读这一项。"
                         ),
                     },
                 ),
@@ -479,13 +550,14 @@ class AICG3DPromptSegmentSplit:
         global_text="",
         global_prompt_visible=False,
     ):
+        # 这三个只给画布上的「一键填入」按钮用，走线时不读；
+        # seconds_mode 现在也会写进「全部分段」，由段落节点按自己那一段取用。
         del (
             auto_fill,
             randomize_seed,
             seed_start,
-            seconds_mode,
             global_prompt_visible,
-        )  # 只给界面按钮用，走线时不影响
+        )
 
         try:
             prompts, seconds = parse_prompt_text(
@@ -506,12 +578,31 @@ class AICG3DPromptSegmentSplit:
         cap = max(1, min(int(max_segments or MAX_SEGMENTS), MAX_SEGMENTS))
         if len(prompts) > cap:
             print(
-                "[AICG3D 分段提示词解析] 解析出 {} 段，本次只输出前 {} 段（「解析上限」最多 {} 段）。".format(
-                    len(prompts), cap, MAX_SEGMENTS
-                )
+                "[AICG3D 分段提示词解析] 解析出 {} 段，「解析上限」是 {} 段："
+                "前 {} 段会送进「全部分段」输出并参与一键填入，第 {} 段往后不送（原文不删）。".format(
+                    len(prompts), cap, cap, cap + 1
+                ),
+                flush=True,
             )
+        # 默认折叠的界面按钮控制（auto_fill / randomize_seed / seed_start）只作用于画布写入，
+        # 走线时不读它们；这里只按 seconds_mode 决定每段秒数怎么给。
+        trimmed_prompts = prompts[:cap]
+        trimmed_seconds = list(seconds or [])[:cap]
+        if len(trimmed_seconds) < len(trimmed_prompts):
+            trimmed_seconds.extend(
+                [float(default_seconds or DEFAULT_SECONDS)] * (len(trimmed_prompts) - len(trimmed_seconds))
+            )
+        segments = AICG3DPromptSegments(
+            items=[
+                (compose_global_prompt(global_text, text_value), float(sec or DEFAULT_SECONDS))
+                for text_value, sec in zip(trimmed_prompts, trimmed_seconds)
+            ],
+            seconds_mode=str(seconds_mode or SECONDS_FROM_TEXT),
+            default_seconds=float(default_seconds or DEFAULT_SECONDS),
+            source_total=len(prompts),
+        )
         # 图形界面按钮会把全局提示词拼到每一段；走线时也保持一致。
-        return (compose_global_prompt(global_text, prompts[0]),)
+        return (segments.items[0][0], segments)
 
 
 class AICG3DPromptSegmentSplitLegacy(AICG3DPromptSegmentSplit):

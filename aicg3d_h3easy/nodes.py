@@ -3588,6 +3588,8 @@ class MiniMaxH3SegmentSample:
     # Motion Context keeps a phase-aligned slice of the sampled latent tail so
     # the next segment can continue it without a lossy VAE round trip.
     motion_context_tail_latent: torch.Tensor | None = None
+    # 本段界面上的名义秒数：只用于整链结束时报「名义 X s → 交付 Y s」。
+    seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3754,6 +3756,46 @@ def _media_loader_input_path(filename: str) -> str:
     return path
 
 
+def _media_loader_load_image(filename: str) -> torch.Tensor:
+    """把静态图片读成与 LoadImage 同构的 IMAGE 张量（1, H, W, 3, float32, 0-1）。
+
+    刻意不再调用 ``nodes.LoadImage``：ComfyUI 0.46 起它把静态图片也送进 PyAV 视频解码
+    路径（VideoFromFile.get_components → frame_store/host_frames）。aimdo 主机缓冲启用时，
+    ``frames`` 与 ``alphas`` 两个 store 可能一个拿到 HostFrames、一个回退 FrameChunks，
+    于是 uint8 帧被按 float32 写进 host buffer，报
+    "cannot reshape array of size ... into shape (H,W,3)"；另外每张图片返回的张量还会
+    钉住一整块 host buffer。段落链跑到十几段后，第二次 host buffer 预留就失败，整条链必断。
+    静态图片用 PIL 直接读，既绕开该路径，也不再占主机缓冲。
+    """
+    path = _media_loader_input_path(filename)
+    try:
+        import numpy as np
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as image:
+            image.seek(0)
+            image = ImageOps.exif_transpose(image)
+            if image.mode.startswith("I"):
+                raw = np.asarray(image)
+                if raw.dtype == np.uint16:
+                    array = raw.astype(np.float32) / 65535.0
+                else:
+                    array = np.clip(raw, 0, 65535).astype(np.float32) / 65535.0
+                if array.ndim == 2:
+                    array = np.repeat(array[..., None], 3, axis=-1)
+            else:
+                if image.mode in ("P", "PA"):
+                    image = image.convert("RGBA" if "transparency" in image.info else "RGB")
+                array = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Media Loader could not read image file {os.path.basename(path)!r}: {exc}"
+        ) from exc
+    if array.ndim != 3 or array.shape[-1] < 3 or array.shape[0] < 1 or array.shape[1] < 1:
+        raise ValueError(f"Media Loader found no usable pixels in {os.path.basename(path)!r}")
+    return torch.from_numpy(np.ascontiguousarray(array[..., :3]))[None, ...]
+
+
 def _media_loader_load_audio(path: str, entry: Mapping[str, Any] | None = None) -> dict[str, Any]:
     try:
         # Match ComfyUI's native LoadAudio node. Its PyAV decoder supports the
@@ -3887,7 +3929,7 @@ class MiniMaxH3EasyMediaLoader:
                 filename = entry["filename"]
                 path = _media_loader_input_path(filename)
                 if media_type == "image":
-                    value = nodes.LoadImage().load_image(filename)[0]
+                    value = _media_loader_load_image(filename)
                 elif media_type == "audio":
                     value = _media_loader_load_audio(path, entry)
                 else:
@@ -6326,11 +6368,32 @@ def _segment_expand_media_placeholders(text: str, items: list[_MediaInput]) -> s
     return UNRESOLVED_REFERENCE_RE.sub(replace_unresolved, resolved)
 
 
-def bind_segment_media(text: str, items: list[_MediaInput]) -> tuple[list[_MediaInput], str]:
+#: One H3 reference call takes at most 9 pictures, 3 video clips and 3 audio
+#: clips - the same slots the core ``MiniMaxH3ReferenceToVideo`` node declares.
+_REFERENCE_LIMITS = {"picture": MAX_IMAGES, "video": MAX_VIDEOS, "audio": MAX_AUDIOS}
+_REFERENCE_TAG_LABEL = {"picture": "Picture", "video": "Video", "audio": "Audio"}
+#: A tag past the budget is softened into plain prose so the prompt keeps its
+#: meaning without asking H3 for a reference slot that does not exist.
+_REFERENCE_TAG_FALLBACK = {"picture": "图像", "video": "视频", "audio": "音频"}
+
+
+def bind_segment_media(
+    text: str,
+    items: list[_MediaInput],
+    limits: dict[str, int] | None = None,
+    scope: str = "",
+    report: dict | None = None,
+) -> tuple[list[_MediaInput], str]:
     """Resolve <Picture/Video/Audio N> tags of one segment against global ordinals.
 
     Returns the referenced media subset plus the segment text rewritten with
     compact local numbering so H3 sees tags that match the subset order.
+
+    ``limits`` bounds the references of one H3 call.  H3 has no tenth picture
+    slot, so a prompt naming ten pictures cannot be sent as written; instead of
+    aborting the whole shot the tags past the budget become plain prose
+    (``图像 9``) and are left out of the reference bundle, with the dropped
+    entries named in the log.  ``limits=None`` keeps the unbounded behaviour.
     """
     text = _segment_expand_media_placeholders(text, items)
     pools = {
@@ -6340,24 +6403,81 @@ def bind_segment_media(text: str, items: list[_MediaInput]) -> tuple[list[_Media
     }
     counters = {"picture": 0, "video": 0, "audio": 0}
     assigned: dict[int, int] = {}
+    downgraded: set[int] = set()
+    overflow: list[tuple[str, int]] = []
     chosen: list[_MediaInput] = []
+
+    assignments: list[tuple[str, int, int]] = []
+    unbound: list[tuple[str, int]] = []
 
     def replace(match: re.Match) -> str:
         kind = match.group(1).lower()
+        label = match.group(1).capitalize()
         pool = pools.get(kind) or []
         ordinal = int(match.group(2))
         if not 1 <= ordinal <= len(pool):
+            # 越界标签不再静默保留：记下来，统一告警（严格模式直接报错）。
+            unbound.append((kind, ordinal))
             return match.group(0)
         item = pool[ordinal - 1]
         marker = id(item)
+        if marker in downgraded:
+            assignments.append((kind, ordinal, 0))
+            return f"{_REFERENCE_TAG_FALLBACK.get(kind, '素材')} {ordinal}"
         if marker in assigned:
-            return f"<{match.group(1).capitalize()} {assigned[marker]}>"
+            assignments.append((kind, ordinal, assigned[marker]))
+            return f"<{label} {assigned[marker]}>"
+        limit = (limits or {}).get(kind)
+        if limit is not None and counters[kind] >= int(limit):
+            downgraded.add(marker)
+            overflow.append((kind, ordinal))
+            return f"{_REFERENCE_TAG_FALLBACK.get(kind, '素材')} {ordinal}"
         counters[kind] += 1
         assigned[marker] = counters[kind]
         chosen.append(item)
-        return f"<{match.group(1).capitalize()} {counters[kind]}>"
+        assignments.append((kind, ordinal, counters[kind]))
+        return f"<{label} {counters[kind]}>"
 
     rewritten = SEGMENT_TAG_PATTERN.sub(replace, str(text or ""))
+    if unbound:
+        listed = "、".join(
+            f"<{_REFERENCE_TAG_LABEL.get(kind, kind.capitalize())} {ordinal}>"
+            f"（该类型仅 {len(pools.get(kind) or [])} 个）"
+            for kind, ordinal in unbound[:8]
+        )
+        more = f" 等 {len(unbound)} 个" if len(unbound) > 8 else ""
+        message = (
+            f"[MiniMax H3 Aicg] {scope or '参考模式'}：提示词里的素材编号超出实际素材数量，"
+            f"{listed}{more}未绑定到任何素材，已原样保留在提示词里（H3 会当成不存在的参考）。"
+            "请检查素材列表顺序或编号。"
+        )
+        if str(os.environ.get("AICG3D_STRICT_REFERENCE_TAGS", "")).strip() in {"1", "true", "on"}:
+            raise ValueError(message)
+        print(message, flush=True)
+    if report is not None:
+        report["scopes"] = scope
+        report["tags"] = assignments
+        report["unbound"] = unbound
+        report["overflow"] = overflow
+        report["chosen"] = [item for item in chosen]
+    if overflow:
+        listed = "、".join(
+            f"<{_REFERENCE_TAG_LABEL.get(kind, kind.capitalize())} {ordinal}>"
+            for kind, ordinal in overflow[:6]
+        )
+        more = f" 等 {len(overflow)} 个" if len(overflow) > 6 else ""
+        used = {"image": 0, "video": 0, "audio": 0}
+        for item in chosen:
+            if item.media_type in used:
+                used[item.media_type] += 1
+        print(
+            f"[MiniMax H3 Aicg] {scope or '参考模式'}：提示词引用的素材超过单次上限"
+            f"（{MAX_IMAGES} 图 / {MAX_VIDEOS} 视频 / {MAX_AUDIOS} 音频），"
+            f"已把 {listed}{more} 改成纯文本、不送入参考；"
+            f"本次实际送 {used['image']} 张图 / {used['video']} 条视频 / {used['audio']} 段音频。"
+            "要完整使用这些素材，请拆成两段或改写提示词。",
+            flush=True,
+        )
     return chosen, rewritten
 
 
@@ -6592,7 +6712,63 @@ def _apply_character_voice_cast(
     return result_items, "\n".join(lock_lines) + "\n\n" + source
 
 
-def bind_reference_media(text: str, items: list[_MediaInput]) -> tuple[list[_MediaInput], str]:
+_REFERENCE_MEDIA_LABELS = {"image": "图片", "video": "视频", "audio": "音频"}
+
+
+def _reference_media_label(item: _MediaInput) -> str:
+    """Log-friendly media name: library slot first, media type otherwise."""
+    kind = _REFERENCE_MEDIA_LABELS.get(str(item.media_type or ""), str(item.media_type or "素材"))
+    try:
+        index = int(getattr(item, "input_index", 0) or 0)
+    except (TypeError, ValueError):
+        index = 0
+    return f"{kind}#{index}" if index else kind
+
+
+def _limit_reference_media(
+    items: list[_MediaInput],
+    scope: str = "",
+    *,
+    reason: str = "提示词没有引用画面标签",
+) -> list[_MediaInput]:
+    """Clamp one H3 reference call to the model budget (9 images / 3 video / 3 audio).
+
+    The Media Loader is deliberately an unrestricted library, but a single H3
+    reference call only takes 9 pictures, 3 videos and 3 audio clips.  A prompt
+    without any <Picture N> falls back to "send the whole library", so a library
+    with more than nine pictures could never run: it went straight to the hard
+    budget error below.  Keep the budgeted prefix in library order instead, and
+    name what was left out so the tag can be written when it is really needed.
+    """
+    limits = {"image": MAX_IMAGES, "video": MAX_VIDEOS, "audio": MAX_AUDIOS}
+    kept: list[_MediaInput] = []
+    dropped: list[_MediaInput] = []
+    used = {"image": 0, "video": 0, "audio": 0}
+    for item in items:
+        kind = str(item.media_type or "").lower()
+        limit = limits.get(kind)
+        if limit is None or used.get(kind, 0) < limit:
+            kept.append(item)
+            if kind in used:
+                used[kind] += 1
+            continue
+        dropped.append(item)
+    if dropped:
+        names = "、".join(_reference_media_label(item) for item in dropped[:6])
+        more = f" 等 {len(dropped)} 项" if len(dropped) > 6 else ""
+        print(
+            f"[MiniMax H3 Aicg] {scope or '参考模式'}：{reason}，"
+            f"已按库内顺序只送前 {MAX_IMAGES} 张图 / {MAX_VIDEOS} 条视频 / {MAX_AUDIOS} 段音频"
+            f"（模型单次参考上限）；超出预算被忽略的是 {names}{more}。"
+            "要让其它素材参与，请在提示词里写 <Picture N>（序号按资源库顺序）。",
+            flush=True,
+        )
+    return kept
+
+
+def bind_reference_media(
+    text: str, items: list[_MediaInput], scope: str = ""
+) -> tuple[list[_MediaInput], str]:
     """Narrow one reference call to the media its prompt actually mentions.
 
     The Media Loader is an unrestricted library, while a single H3 reference
@@ -6601,7 +6777,9 @@ def bind_reference_media(text: str, items: list[_MediaInput]) -> tuple[list[_Med
     compactly so the tags in the prompt and the references handed to H3 stay
     aligned. Prompts without any tag keep images and videos for backward
     compatibility, but unmentioned audio is discarded so the resource
-    library cannot silently supply reference audio.
+    library cannot silently supply reference audio, and the fallback is
+    clamped to the same per-call budget (first 9 pictures / first 3 videos)
+    so a library larger than the model budget cannot hard-fail the call.
     """
     source = str(text or "")
     if not items:
@@ -6611,22 +6789,53 @@ def bind_reference_media(text: str, items: list[_MediaInput]) -> tuple[list[_Med
         # Images and videos remain backward-compatible when no tag is written,
         # but standalone audio is an explicit reference capability.  Keeping an
         # untagged audio clip here would silently reuse it as reference audio.
+        # An untagged call also used to ship the whole library, so anything past
+        # the per-call budget (9 images / 3 videos) failed the budget check.
+        label = scope or "参考模式"
         visual_items = [item for item in items if item.media_type != "audio"]
         if len(visual_items) != len(items):
             print(
-                "[MiniMax H3 Aicg] 参考模式：提示词未引用 <Audio N>，"
+                f"[MiniMax H3 Aicg] {label}：提示词未引用 <Audio N>，"
                 "已忽略资源库中的音频；图片和视频参考保持不变。"
             )
-        return visual_items, source
-    chosen, rewritten = bind_segment_media(source, items)
+        return _limit_reference_media(visual_items, label), source
+    label = scope or "参考模式"
+    chosen, rewritten = bind_segment_media(
+        source, items, _REFERENCE_LIMITS, label
+    )
     audio_count = sum(1 for item in chosen if item.media_type == "audio")
     if audio_count == 0 and any(item.media_type == "audio" for item in items):
         print(
             "[MiniMax H3 Aicg] 参考模式：提示词没有有效的 <Audio N>，"
             "已忽略资源库中的音频。"
         )
+    if not any(item.media_type in {"image", "video"} for item in chosen):
+        # The prompt named only audio (or no usable visual tag). Ref2VA still
+        # needs at least one visual reference, so keep the library's untagged
+        # pictures/videos as fallback visuals instead of failing the shot;
+        # they ride along without a prompt tag, same as the no-tag path.
+        chosen_ids = {id(item) for item in chosen}
+        untagged_visuals = [
+            item for item in items
+            if item.media_type in {"image", "video"} and id(item) not in chosen_ids
+        ]
+        if untagged_visuals:
+            print(
+                f"[MiniMax H3 Aicg] {label}：提示词只引用了音频、没有点名图片/视频；"
+                f"已把资源库中的 {len(untagged_visuals)} 个画面素材作为兜底参考一并送入。"
+                "要指定具体人物或场景画面，请在提示词里写 <Picture N> / <Video N>。"
+            )
+            chosen = _limit_reference_media(
+                chosen + untagged_visuals,
+                label,
+                reason="兜底画面素材超过单次上限",
+            )
     if not chosen:
-        return [item for item in items if item.media_type != "audio"], rewritten
+        return _limit_reference_media(
+            [item for item in items if item.media_type != "audio"],
+            label,
+            reason="提示词里的标签没有命中任何素材",
+        ), rewritten
     return chosen, rewritten
 
 
@@ -6849,21 +7058,25 @@ def _validate_reference_media(items: list[_MediaInput], scope: str = "Reference 
         raise ValueError(f"{scope} needs an image or video in addition to audio")
 
 
+def _normalize_audio_payload(source: Any, scope: str) -> Mapping[str, Any]:
+    """Validate an AUDIO payload and return a CPU-contiguous normalized copy."""
+    if not isinstance(source, Mapping) or not isinstance(source.get("waveform"), torch.Tensor):
+        raise ValueError(f"{scope} 参考音频必须是有效的 AUDIO 载荷")
+    waveform = source["waveform"]
+    if waveform.ndim != 3 or waveform.shape[-1] < 1:
+        raise ValueError(f"{scope} 参考音频为空")
+    return {
+        "waveform": waveform.detach().to("cpu").contiguous(),
+        "sample_rate": _audio_sample_rate(source),
+    }
+
+
 def _extract_digital_human_audio(items: list[_MediaInput], scope: str) -> tuple[list[_MediaInput], Mapping[str, Any]]:
     """Split one Media audio driver from the visual references."""
     audios = [item for item in items if item.media_type == "audio"]
     if len(audios) != 1:
         raise ValueError(f"{scope} digital human mode needs exactly one audio resource in Media")
-    source = audios[0].value
-    if not isinstance(source, Mapping) or not isinstance(source.get("waveform"), torch.Tensor):
-        raise ValueError(f"{scope} digital human audio must be a valid AUDIO payload")
-    waveform = source["waveform"]
-    if waveform.ndim != 3 or waveform.shape[-1] < 1:
-        raise ValueError(f"{scope} digital human audio is empty")
-    normalized = {
-        "waveform": waveform.detach().to("cpu").contiguous(),
-        "sample_rate": _audio_sample_rate(source),
-    }
+    normalized = _normalize_audio_payload(audios[0].value, scope)
     return [item for item in items if item.media_type in {"image", "video"}], normalized
 
 
@@ -6986,8 +7199,8 @@ def _run_rife_transition(
 class MiniMaxH3Easy:
     CATEGORY = "AICG3D/H3 工作流"
     FUNCTION = "generate"
-    RETURN_TYPES = ("MODEL", "MINIMAX_H3_CONTEXT")
-    RETURN_NAMES = ("model", "h3_context")
+    RETURN_TYPES = ("MINIMAX_H3_CONTEXT", "MODEL")
+    RETURN_NAMES = ("h3_context", "model")
     DESCRIPTION = "One MiniMax H3 node for T2VA, I2VA, FL2VA, L2VA, Ref2VA, and digital-human workflows."
 
     @classmethod
@@ -7200,7 +7413,9 @@ class MiniMaxH3Easy:
                 )
         if mode == MODE_DIGITAL_HUMAN:
             visual_items, source_audio = _extract_digital_human_audio(items, "MiniMax H3 Aicg")
-            visual_items, prompt = bind_reference_media(prompt, visual_items)
+            visual_items, prompt = bind_reference_media(
+                prompt, visual_items, "MiniMax H3 Aicg digital human mode"
+            )
             _validate_reference_media(visual_items, "MiniMax H3 Aicg digital human mode")
             prompt = re.sub(r"<Audio\s+\d+>", "", prompt, flags=re.IGNORECASE)
             model = h3_bundle.model_for("ref2va")
@@ -7239,7 +7454,7 @@ class MiniMaxH3Easy:
                 "rife": _normalize_digital_human_rife_settings(kwargs),
             }
         elif mode == MODE_REFERENCE and items:
-            items, prompt = bind_reference_media(prompt, items)
+            items, prompt = bind_reference_media(prompt, items, "MiniMax H3 Aicg 参考模式")
             _sync_reference_video_cache_scope(items)
             _validate_reference_media(items)
             model = h3_bundle.model_for("ref2va")
@@ -7269,7 +7484,7 @@ class MiniMaxH3Easy:
             source_audio=source_audio if mode == MODE_DIGITAL_HUMAN else None,
             digital_human_plan=digital_human_plan,
         )
-        result = (context.model, context)
+        result = (context, context.model)
         if optimization.marker:
             return {
                 "ui": {
@@ -7293,8 +7508,8 @@ class MiniMaxH3EasySelectedVideoContext(MiniMaxH3Easy):
 
     CATEGORY = "AICG3D/H3 工作流"
     FUNCTION = "generate"
-    RETURN_TYPES = ("MODEL", "MINIMAX_H3_CONTEXT")
-    RETURN_NAMES = ("model", "h3_context")
+    RETURN_TYPES = ("MINIMAX_H3_CONTEXT", "MODEL")
+    RETURN_NAMES = ("h3_context", "model")
     DESCRIPTION = (
         "Prepare a custom one- or multi-segment plan from a selected candidate VIDEO. "
         "Connect the H3 Context to Segment Sample, then Segment Refine and Segment Decode."
@@ -7733,6 +7948,7 @@ class MiniMaxH3EasySelectedVideoContext(MiniMaxH3Easy):
             # 因为位置被摘掉而落空。
             media, rewritten = bind_segment_media(
                 _segment_expand_media_placeholders(text, library_items), items,
+                _REFERENCE_LIMITS, f"换人·选中视频 第{index}段",
             )
             if use_video_reference:
                 # 把这一段对应的原片画面作为 <Video 1> 参考交给 H3。没有它，模型只拿到
@@ -7820,7 +8036,7 @@ class MiniMaxH3EasySelectedVideoContext(MiniMaxH3Easy):
             source_audio=source_audio,
             selected_video=selected_video,
         )
-        result = (context.model, context)
+        result = (context, context.model)
         if optimization.marker:
             return {
                 "ui": {
@@ -7999,8 +8215,8 @@ class MiniMaxH3EasyContextSegments:
 
     CATEGORY = "AICG3D/H3 工作流"
     FUNCTION = "generate"
-    RETURN_TYPES = ("MODEL", "MINIMAX_H3_CONTEXT")
-    RETURN_NAMES = ("model", "h3_context")
+    RETURN_TYPES = ("MINIMAX_H3_CONTEXT", "MODEL")
+    RETURN_NAMES = ("h3_context", "model")
     DESCRIPTION = (
         "Prepare a Context Segment plan for MiniMax H3. Select the audio mode; Digital Human "
         "uses one Media audio track as a locked external driver, or falls back to normal "
@@ -8113,7 +8329,9 @@ class MiniMaxH3EasyContextSegments:
         )
         uses_media = source_audio is not None
         for index, (text, seconds) in enumerate(zip(segments, seconds_list), start=1):
-            media, rewritten = bind_segment_media(text, items)
+            media, rewritten = bind_segment_media(
+                text, items, _REFERENCE_LIMITS, f"换人·上下文 第{index}段"
+            )
             if normalized_audio_mode == CONTEXT_AUDIO_DIGITAL_HUMAN:
                 media = [item for item in media if item.media_type in {"image", "video"}]
                 rewritten = re.sub(r"<Audio\s+\d+>", "", rewritten, flags=re.IGNORECASE)
@@ -8158,7 +8376,7 @@ class MiniMaxH3EasyContextSegments:
             segment_plan=plan,
             source_audio=source_audio,
         )
-        return (context.model, context)
+        return (context, context.model)
 
     @classmethod
     def generate(cls, h3_bundle, mode, audio_mode, prompt, resolution, aspect_ratio, width, height, seconds, segment_seconds, context_length, continuity_mode, advanced, fps, keyframe_role, ref_image_size, reference_mention_mode, context_prompt_optimizer_mode, context_prompt_optimizer_concurrency, **kwargs):
@@ -8623,6 +8841,20 @@ class MiniMaxH3EasyRenderAdvanced:
                         "tooltip": "把 RelayVSR 每帧亮度锁回未放大原片，避免超分后整体曝光变化；不改变原音频。",
                     },
                 ),
+                # 追加在最后：旧工作流按位置保存的 widget 值不会被挤乱。
+                "cfg": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 30.0,
+                        "step": 0.1,
+                        "tooltip": (
+                            "正/负提示词引导强度。1.0 = 只跑正向条件（旧版行为，最快）；"
+                            "大于 1 且接了「negative」才启用真 CFG，每步多跑一遍模型，速度约减半。"
+                        ),
+                    },
+                ),
             },
             "optional": {
                 # MODEL 补丁链显式连线优先；未连接时继续使用 h3_context 自带模型。
@@ -8661,6 +8893,15 @@ class MiniMaxH3EasyRenderAdvanced:
                     "MODEL",
                     {"tooltip": "潜空间放大后第二段高清采样使用的模型；不接时沿用首采模型。"},
                 ),
+                "negative": (
+                    "CONDITIONING",
+                    {
+                        "tooltip": (
+                            "可选负向条件（要排除的内容）。配上 cfg > 1 才真正生效；"
+                            "不接就按单条件跑，和旧版一致。"
+                        ),
+                    },
+                ),
             },
         }
 
@@ -8678,6 +8919,8 @@ class MiniMaxH3EasyRenderAdvanced:
             "digital_human_refiner_lora",
             "relay_vsr_enabled", "relay_vsr_model", "relay_vsr_vae",
             "relay_vsr_detail", "relay_lock_source_exposure",
+            "custom_sigmas_enabled", "custom_sigmas_string", "custom_sigmas_steps",
+            "cfg",
         )
         return "|".join(str(kwargs.get(key, "")) for key in keys)
 
@@ -8935,6 +9178,8 @@ class MiniMaxH3EasyRenderAdvanced:
         sampler: Any = None,
         on_step: Any = None,
         on_preview: Any = None,
+        cfg: float = 1.0,
+        negative: Any = None,
     ):
         """Complete a full first pass, then refine the upscaled video latent."""
         from aicg3d_h3easy.aicg3d_sampler import AICG3DSamplerAdvanced
@@ -8979,6 +9224,8 @@ class MiniMaxH3EasyRenderAdvanced:
             sigmas=None,
             on_step=on_step,
             on_preview=on_preview,
+            cfg=cfg,
+            negative=negative,
         )
         return _restore_audio_latent(second_latent, audio_latent)
 
@@ -9007,6 +9254,8 @@ class MiniMaxH3EasyRenderAdvanced:
         external_sampler: Any = None,
         external_sigmas: Any = None,
         digital_human_refiner_lora: str = "none",
+        cfg: float = 1.0,
+        negative: Any = None,
     ):
         """在同一个渲染器内完成长音频数字人的自动分段与最终合成。"""
         plan = h3_context.digital_human_plan
@@ -9123,6 +9372,8 @@ class MiniMaxH3EasyRenderAdvanced:
                 sigmas=sigmas_tensor,
                 on_step=lambda *_args: callback(0, None, None, 0),
                 on_preview=on_preview,
+                cfg=cfg,
+                negative=negative,
             )
             sampled = first_latent
             if refine_enabled:
@@ -9140,7 +9391,8 @@ class MiniMaxH3EasyRenderAdvanced:
                     output_scale=output_scale,
                     sampler=sampler_obj,
                     on_step=lambda *_args: callback(0, None, None, 0),
-                    on_preview=on_preview,
+                    cfg=cfg,
+                    negative=negative,
                 )
             video_latent, _audio_latent = _segment_latent_streams(sampled)
             frames = nodes.VAEDecode().decode(h3_context.video_vae, {"samples": video_latent})[0]
@@ -9231,10 +9483,22 @@ class MiniMaxH3EasyRenderAdvanced:
         relay_vsr_vae="",
         relay_vsr_detail=0.5,
         relay_lock_source_exposure=True,
+        custom_sigmas_enabled=False,
+        custom_sigmas_string="",
+        custom_sigmas_steps=10,
+        cfg=1.0,
+        negative=None,
     ):
         if not isinstance(h3_context, MiniMaxH3Context):
             raise ValueError("Connect the H3 Context output from a MiniMax H3 Aicg node")
         model = _resolve_h3_model(h3_context, model)
+        sigmas = _resolve_custom_sigmas(
+            sigmas,
+            custom_sigmas_enabled,
+            custom_sigmas_string,
+            custom_sigmas_steps,
+            "AICG-渲染器（高级·加速）",
+        )
         if h3_context.conditioning is None or h3_context.latent is None:
             raise ValueError(
                 "MiniMax H3 Aicg 渲染器（高级）只处理单段生成：请把上游 MiniMax H3 Aicg "
@@ -9291,6 +9555,8 @@ class MiniMaxH3EasyRenderAdvanced:
                     digital_human_refiner_lora=digital_human_refiner_lora,
                     external_sampler=sampler,
                     external_sigmas=sigmas,
+                    cfg=cfg,
+                    negative=negative,
                 )
             else:
                 if bool(digital_human_selflift):
@@ -9328,6 +9594,8 @@ class MiniMaxH3EasyRenderAdvanced:
                         sigmas=sigmas,
                         on_step=first_step,
                         on_preview=on_preview,
+                        cfg=cfg,
+                        negative=negative,
                     )
                     sampled = self._run_secondary_sample(
                         first_latent=first_latent,
@@ -9344,6 +9612,8 @@ class MiniMaxH3EasyRenderAdvanced:
                         sampler=sampler,
                         on_step=second_step,
                         on_preview=on_preview,
+                        cfg=cfg,
+                        negative=negative,
                     )
                 else:
                     sampling_steps = _external_sampling_steps(sigmas, steps)
@@ -9361,6 +9631,8 @@ class MiniMaxH3EasyRenderAdvanced:
                         sigmas=sigmas,
                         on_step=reporter.update_sample,
                         on_preview=on_preview,
+                        cfg=cfg,
+                        negative=negative,
                     )
                 reporter.begin_decode()
                 frames, audio = self._decode_av(h3_context, sampled)
@@ -9530,6 +9802,113 @@ def _external_sampling_steps(sigmas: Any, fallback: Any) -> int:
     return max(1, int(fallback or 1))
 
 
+#: 节点内置的「自定义 Sigmas」：与 KJNodes 的 Custom Sigmas 完全同一套解析规则，
+#: 省掉画布上额外挂一颗节点。空字符串 = 关闭，继续用 调度器 + 步数。
+CUSTOM_SIGMAS_HINT = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+
+
+def _parse_custom_sigmas(text: str) -> list[float] | None:
+    """把 ``1.0, 0.97, 0.8`` 这样的文本拆成浮点列表；空文本返回 None。"""
+    raw = (
+        str(text or "")
+        .replace("\r", ",")
+        .replace("\n", ",")
+        .replace(";", ",")
+        .replace("，", ",")
+    )
+    values: list[float] = []
+    for chunk in raw.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            values.append(float(chunk))
+        except ValueError as exc:
+            raise ValueError(
+                f"自定义 Sigmas 里有无法解析的数值：{chunk!r}。"
+                f"请用英文逗号分隔，例如 {CUSTOM_SIGMAS_HINT}"
+            ) from exc
+    return values or None
+
+
+def _loglinear_interp_sigmas(values: Any, count: int):
+    """与 KJNodes ``loglinear_interp`` 同一算法：对递减序列做对数线性插值。"""
+    import numpy as np
+
+    source = np.asarray(values, dtype=np.float64)
+    # 0 在对数里是 -inf：夹到一个极小正数，插值结果与 KJNodes 的 exp(-inf)=0 一致。
+    logged = np.log(np.maximum(source, 1e-12))
+    xs = np.linspace(0.0, 1.0, logged.size)
+    ys = logged[::-1]
+    new_xs = np.linspace(0.0, 1.0, int(count))
+    new_ys = np.interp(new_xs, xs, ys)
+    return np.exp(new_ys)[::-1].copy()
+
+
+def _custom_sigmas_tensor(text: str, steps: Any, scope: str = ""):
+    """文本 -> H3 采样用的 SIGMAS 张量；空文本返回 None（表示不启用）。"""
+    values = _parse_custom_sigmas(text)
+    if values is None:
+        return None
+    if len(values) < 2:
+        raise ValueError(
+            f"自定义 Sigmas 至少需要两个数值（首项是起始 sigma，末项是终点 0），"
+            f"当前只有一个：{values[0]}"
+        )
+    if any(value < 0 for value in values):
+        raise ValueError("自定义 Sigmas 不能有负数，请检查数值列表")
+    total = max(1, int(steps or 1)) + 1
+    tensor = torch.tensor(values, dtype=torch.float32)
+    if tensor.numel() != total:
+        tensor = torch.tensor(
+            _loglinear_interp_sigmas(values, total), dtype=torch.float32
+        )
+    tensor = tensor.float().contiguous()
+    tensor[-1] = 0.0
+    if bool((tensor[:-1] - tensor[1:] < 0).any()):
+        print(
+            f"[MiniMax H3 Aicg] {scope or '渲染器'}：自定义 Sigmas 不是严格递减，"
+            "采样可能出现回噪或画质跳变，请检查数值顺序。",
+            flush=True,
+        )
+    return tensor
+
+
+def _resolve_custom_sigmas(
+    external_sigmas: Any,
+    enabled: Any,
+    text: Any,
+    steps: Any,
+    scope: str = "",
+):
+    """外部 SIGMAS 优先；没接线时用节点内置的自定义 Sigmas（开关控制）。"""
+    label = scope or "渲染器"
+    if external_sigmas is not None:
+        if bool(enabled) and str(text or "").strip():
+            print(
+                f"[MiniMax H3 Aicg] {label}：外部 Sigmas 已连接，"
+                "节点内自定义 Sigmas 不生效（外部优先）。",
+                flush=True,
+            )
+        return external_sigmas
+    if not bool(enabled):
+        return None
+    tensor = _custom_sigmas_tensor(text, steps, label)
+    if tensor is None:
+        print(
+            f"[MiniMax H3 Aicg] {label}：已打开自定义 Sigmas，但输入为空，"
+            "本次改用 调度器 + 步数。",
+            flush=True,
+        )
+        return None
+    print(
+        f"[MiniMax H3 Aicg] {label}：自定义 Sigmas 生效，{int(tensor.numel()) - 1} 步"
+        "（覆盖调度器、步数与降噪截断）。",
+        flush=True,
+    )
+    return tensor
+
+
 def _preview_step_filter(interval: Any):
     """按「预览间隔」筛采样步：返回 ``should_push(step, total) -> bool``。
 
@@ -9570,17 +9949,24 @@ def _unpack_pass1(pass1: Any) -> tuple[Any, Any]:
 
 
 class MiniMaxH3EasyRenderAdvancedWithModel(MiniMaxH3EasyRenderAdvanced):
-    """Same renderer, with MODEL ordered before H3 Context for a clean two-track layout."""
+    """Same renderer, with H3 Context above MODEL for a clean two-track layout."""
 
     DESCRIPTION = (
-        "AICG-渲染器（高级·加速）：MODEL 优先使用显式补丁链，H3 Context 负责条件与 latent。"
+        "AICG-渲染器（高级·加速）：H3 Context 负责条件与 latent，MODEL 优先使用显式补丁链。"
     )
 
     @classmethod
     def INPUT_TYPES(cls):
         base = super().INPUT_TYPES()
-        required = {"model": ("MODEL",)}
-        required.update(base["required"])
+        base_required = dict(base["required"])
+        # cfg 是最后追加的新控件：先摘出来，最后再放回末尾，
+        # 免得它插在 relay_vsr_* 之前把这些历史控件的位置挤错行。
+        cfg_definition = base_required.pop("cfg")
+        required = {}
+        # 两条数据轨道：H3 Context 在上、模型在下；其余基础控件保持原有顺序。
+        required["h3_context"] = base_required.pop("h3_context")
+        required["model"] = ("MODEL",)
+        required.update(base_required)
         optional = dict(base.get("optional", {}))
         optional.pop("model", None)
         # 高级输入使用一个可记忆的总开关折叠。采样预览固定放在最后一行，
@@ -9612,6 +9998,47 @@ class MiniMaxH3EasyRenderAdvancedWithModel(MiniMaxH3EasyRenderAdvanced):
         # RelayVSR controls stay after every legacy widget. The frontend moves
         # them visually, while old positional workflow values remain valid.
         required.update(relay_definitions)
+        # 内置「自定义 Sigmas」：省掉画布外挂的 Custom Sigmas 节点。三个控件
+        # 追加在最后，旧工作流按位置保存的 widget 值不会被挤乱；界面上由
+        # 「自定义 Sigmas」开关折叠，关着时不占行高。外接 sigmas 接口仍然保留。
+        required["custom_sigmas_enabled"] = (
+            "BOOLEAN",
+            {
+                "default": False,
+                "tooltip": (
+                    "开 = 显示节点内置的自定义 Sigmas 输入（纯文本升格码），直接覆盖调度器和步数；"
+                    "关 = 收起这两行，继续用 调度器 + 步数。"
+                    "外部 sigmas 接口仍然有效，接上线后外部优先。"
+                ),
+            },
+        )
+        required["custom_sigmas_string"] = (
+            "STRING",
+            {
+                "default": "",
+                "multiline": True,
+                "tooltip": (
+                    "自定义 Sigmas（升格码）：英文逗号分隔的 sigma 序列，例如 "
+                    f"{CUSTOM_SIGMAS_HINT}"
+                    "。项数不等于「步数 + 1」时自动做对数线性插值（与 KJNodes Custom Sigmas 同一算法）。"
+                ),
+            },
+        )
+        required["custom_sigmas_steps"] = (
+            "INT",
+            {
+                "default": 10,
+                "min": 1,
+                "max": 255,
+                "step": 1,
+                "tooltip": (
+                    "自定义 Sigmas 的目标步数：序列项数不是 步数+1 时按这个步数做对数线性插值；"
+                    "生效后实际采样步数由这条曲线决定，节点上的「步数」不再起作用。"
+                ),
+            },
+        )
+        # 新控件统一放在最后一位：旧工作流按位置保存的 widget 值不会被挤乱。
+        required["cfg"] = cfg_definition
         return {"required": required, "optional": optional}
 
 
@@ -9677,10 +10104,10 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
                     "INT",
                     {
                         "default": 0,
-                        "min": 0,
+                        "min": -1,
                         "max": 0xFFFFFFFFFFFFFFFF,
                         "control_after_generate": True,
-                        "tooltip": "一采噪声种子；0 = 每次随机。",
+                        "tooltip": "一采噪声种子；0 或 -1 = 每次随机（实际种子会打在采样日志里）。",
                     },
                 ),
                 "sampler_name": (comfy.samplers.SAMPLER_NAMES,),
@@ -9752,6 +10179,20 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
                         "tooltip": "内部缓存序号：右上角完整运行时自动更新，用于强制重新一采。"
                     },
                 ),
+                # 追加在最后：旧工作流按位置保存的 widget 值不会被挤乱。
+                "cfg": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 30.0,
+                        "step": 0.1,
+                        "tooltip": (
+                            "正/负提示词引导强度。1.0 = 只跑正向条件（旧版行为，最快）；"
+                            "大于 1 且接了「negative」才启用真 CFG，每步多跑一遍模型，速度约减半。"
+                        ),
+                    },
+                ),
             },
             "optional": {
                 "model": ("MODEL",),
@@ -9763,6 +10204,10 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
                     "SIGMAS",
                     {"tooltip": "可选外部 Sigmas，例如 DMAD Sigmas。连接后覆盖 scheduler、steps 和 denoise 截断。"},
                 ),
+                "negative": (
+                    "CONDITIONING",
+                    {"tooltip": "可选负向条件；配上 cfg > 1 才真正生效，不接就按单条件跑。"},
+                ),
             },
         }
 
@@ -9773,6 +10218,7 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
             "sampler", "sigmas", "sample_preview", "preview_interval",
             "decode_first_pass",
             "run_nonce",
+            "cfg",
         )
         return "|".join(str(kwargs.get(key, "")) for key in keys)
 
@@ -9789,9 +10235,11 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
         cleanup_after_run=RENDER_CLEANUP_UNLOAD,
         decode_first_pass=True,
         run_nonce=0,
+        cfg=1.0,
         model=None,
         sampler=None,
         sigmas=None,
+        negative=None,
     ):
         if not isinstance(h3_context, MiniMaxH3Context):
             raise ValueError("Connect the H3 Context output from a MiniMax H3 Aicg node")
@@ -9842,6 +10290,8 @@ class MiniMaxH3EasyRenderPass1(MiniMaxH3EasyRenderAdvanced):
                 sigmas=sigmas,
                 on_step=reporter.update_stage,
                 on_preview=on_preview,
+                cfg=cfg,
+                negative=negative,
             )
 
             # ---- 可选解码：连通二采时可以跳过，直接把一采 latent 交给下游 ----
@@ -9939,10 +10389,10 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
                     "INT",
                     {
                         "default": 0,
-                        "min": 0,
+                        "min": -1,
                         "max": 0xFFFFFFFFFFFFFFFF,
                         "control_after_generate": True,
-                        "tooltip": "二采噪声种子；0 = 每次随机。",
+                        "tooltip": "二采噪声种子；0 或 -1 = 每次随机（实际种子会打在采样日志里）。",
                     },
                 ),
                 "second_pass_denoise": (
@@ -10202,6 +10652,21 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
                         "tooltip": "SeedVR2 的 VAE 分块编解码；长视频和高分辨率建议开，能显著降低显存峰值。",
                     },
                 ),
+                # 追加在最后：旧工作流按位置保存的 widget 值不会被挤乱。
+                "cfg": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 30.0,
+                        "step": 0.1,
+                        "tooltip": (
+                            "正/负提示词引导强度。1.0 = 只跑正向条件（旧版行为，最快）；"
+                            "大于 1 且接了「negative」才启用真 CFG，每步多跑一遍模型，速度约减半。"
+                            "「二采分块采样」开时暂不生效。"
+                        ),
+                    },
+                ),
             },
             "optional": {
                 "sampler": (
@@ -10211,6 +10676,10 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
                 "sigmas": (
                     "SIGMAS",
                     {"tooltip": "可选外部 Sigmas，例如 DMAD Sigmas。连接后覆盖 scheduler、steps 和 denoise 截断。"},
+                ),
+                "negative": (
+                    "CONDITIONING",
+                    {"tooltip": "可选负向条件；配上 cfg > 1 才真正生效（二采分块采样时不生效）。"},
                 ),
             },
         }
@@ -10229,6 +10698,7 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
             "repair_temporal_overlap", "repair_color_correction", "repair_quality",
             "repair_device", "repair_blocks_to_swap", "repair_offload_device",
             "repair_vae_tiling",
+            "cfg",
         )
         return "|".join(str(kwargs.get(key, "")) for key in keys)
 
@@ -10668,8 +11138,10 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
         repair_vae_tiling=True,
         output_first_pass=PASS2_FIRST_PASS_OFF,
         cleanup_after_run=RENDER_CLEANUP_UNLOAD,
+        cfg=1.0,
         sampler=None,
         sigmas=None,
+        negative=None,
     ):
         # 一采在上游节点里已经跑完，这里只从它递过来的「一采数据」里取 AV latent 与上下文。
         first_latent, h3_context = _unpack_pass1(pass1)
@@ -10811,6 +11283,11 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
                         sampler=sampler,
                         sigmas=sigmas,
                     )
+                    if negative is not None and float(cfg or 1.0) > 1.0001:
+                        print(
+                            "[MiniMax H3 Aicg] 二采分块采样走的是逐块单条件采样，暂不支持负向 CFG："
+                            f"本次 cfg={float(cfg):.1f} 按 1.0 处理。要真 CFG 请关掉「二采分块采样」。"
+                        )
                 else:
                     (second_latent,) = sampler_helper.sample(
                         model,
@@ -10825,6 +11302,8 @@ class MiniMaxH3EasyRenderPass2(MiniMaxH3EasyRenderAdvanced):
                         sigmas=sigmas,
                         on_step=reporter.update_stage,
                         on_preview=on_preview,
+                        cfg=cfg,
+                        negative=negative,
                     )
 
                 # The sampler may update both streams of the packed AV latent. Video
@@ -11641,7 +12120,9 @@ def _segment_step_prompt_media(
     override_prompt = parts[0] if parts else ""
     library = list(plan.get("media_items") or [])
     explicit_tags = bool(SEGMENT_TAG_PATTERN.search(override_prompt))
-    chosen, rewritten = bind_segment_media(override_prompt, library)
+    chosen, rewritten = bind_segment_media(
+        override_prompt, library, _REFERENCE_LIMITS, "分段采样·提示词覆盖"
+    )
     # A text-only override changes the wording without silently dropping the
     # references already assigned to this segment by the Context node.  Add
     # explicit <Picture/Video/Audio N> tags to select a different subset.
@@ -13534,6 +14015,8 @@ except Exception:
 
 SEQUENCE_CONFIG_TYPE = "MINIMAX_H3_SEQUENCE_CONFIG"
 SEQUENCE_SEGMENT_TYPE = "MINIMAX_H3_SEQUENCE_SEGMENT"
+#: 「AICG3D 分段提示词解析」的「全部分段」输出类型，与 aicg3d/prompt_split.py 保持一致。
+PROMPT_SEGMENTS_TYPE = "AICG3D_PROMPT_SEGMENTS"
 
 SEQUENCE_HANDOFF_LATENT = "尾帧续写（latent）"
 SEQUENCE_HANDOFF_RGB = "尾帧画面（RGB）"
@@ -13602,6 +14085,11 @@ SEQUENCE_SEGMENT_CLEANUP_CHOICES = (
 )
 _SEQUENCE_SEGMENT_FILE_PREFIX = "AICG3D_segment_"
 _SEQUENCE_SEGMENT_FILE_SUFFIX = ".mp4"
+# AICG3D_segment_0001_20261124_120401_198b91f473.mp4
+_SEQUENCE_SEGMENT_FILE_RE = re.compile(
+    rf"^{re.escape(_SEQUENCE_SEGMENT_FILE_PREFIX)}(\d{{4}})"
+    rf"_\d{{8}}_\d{{6}}_[0-9a-f]{{10}}{re.escape(_SEQUENCE_SEGMENT_FILE_SUFFIX)}$"
+)
 
 
 def _sequence_segment_output_directory(raw_directory: Any = "") -> str:
@@ -13675,6 +14163,40 @@ def _sequence_tracked_segment_files(
             else int(limit or 0) <= 0 or int(index) <= int(limit)
         )
     ]
+
+
+def _sequence_scan_disk_segments(
+    directory: Any,
+    requested_indices: list[int] | tuple[int, ...] | None = None,
+) -> dict[int, str]:
+    """扫描分段目录，按段落序号取最新落盘的分段 MP4（重启/崩溃后从磁盘恢复合成）。"""
+    root = str(directory or "").strip()
+    if not root or not os.path.isdir(root):
+        return {}
+    wanted = {int(index) for index in (requested_indices or ()) if int(index) > 0}
+    found: dict[int, str] = {}
+    newest_mtime: dict[int, float] = {}
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return {}
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            match = _SEQUENCE_SEGMENT_FILE_RE.match(entry.name)
+            if not match:
+                continue
+            index = int(match.group(1))
+            if wanted and index not in wanted:
+                continue
+            mtime = entry.stat().st_mtime
+            if index not in newest_mtime or mtime > newest_mtime[index]:
+                newest_mtime[index] = mtime
+                found[index] = os.path.realpath(os.path.abspath(entry.path))
+        except OSError:
+            continue
+    return dict(sorted(found.items()))
 
 
 def _sequence_delete_files(paths: list[str]) -> tuple[int, int]:
@@ -14539,7 +15061,7 @@ def _clamp_resolution_to_profile(resolution: Any, profile: MiniMaxH3VramProfile)
     allowed = [name for name, value in RESOLUTION_MEGAPIXELS.items() if value <= cap_megapixels]
     clamped = max(allowed, key=lambda name: RESOLUTION_MEGAPIXELS[name]) if allowed else cap
     print(
-        f"[MiniMax H3 Aicg] 显存档位「{profile.label}」把画布分辨率从 {current} 降到 {clamped}"
+        f"[MiniMax H3 Aicg][警告] 显存档位「{profile.label}」把画布分辨率从 {current} 降到 {clamped}"
         f"（这一档上限 {cap}）：显存不够时先保跑得完，想跑更大就把档位调高。"
     )
     return clamped
@@ -14622,14 +15144,20 @@ class MiniMaxH3SequenceConfig:
     #: 每段完成后的独立 MP4 保存目录；最终拼接仍使用内存里的采样结果。
     segment_output_directory: str = ""
     segment_cleanup_policy: str = SEQUENCE_SEGMENT_CLEANUP_PROMPT
+    # 共享音轨贴轨（路线 B）：开启后素材库里那条音频贯穿整条段落链，
+    # 采样段不再把它当参考音频，最终合成直接用这条原曲按时间轴贴进成片。
+    soundtrack_override: bool = False
+    #: 负向条件 + CFG：不接 negative / cfg=1.0 时保持原来的单条件采样行为。
+    negative: Any = None
+    cfg: float = 1.0
 
 
 @dataclass(frozen=True)
 class MiniMaxH3SequenceSegment:
     """一段采样完成的视频；``previous`` 把整条段落链串起来。"""
 
-    config: MiniMaxH3SequenceConfig
-    sample: MiniMaxH3SegmentSample
+    config: Optional[MiniMaxH3SequenceConfig]
+    sample: Optional[MiniMaxH3SegmentSample]
     index: int
     previous: "MiniMaxH3SequenceSegment | None" = None
     # 这一段在整条时间轴上的起始帧（前面所有段落的交付帧数之和），
@@ -14644,6 +15172,9 @@ class MiniMaxH3SequenceSegment:
     cache_scope: str = ""
     chain_key: str = ""
     node_id: str = ""
+    #: 磁盘恢复合成：该段来自落盘的分段 MP4，没有内存 latent / config / bundle。
+    #: 非空时合成走 ffmpeg concat 兜底路径，不再走 VAE 解码与整片二采。
+    disk_path: str = ""
 
 
 def _sequence_normalize_int_list(value: Any, *, label: str) -> list[int]:
@@ -14835,8 +15366,15 @@ def _sequence_cache_read_chain(
     expected_count: int = 0,
     segment_indices: Any = None,
     segment_node_ids: Any = None,
-) -> list[MiniMaxH3SequenceSegment]:
-    """读取当前有效段落；节点 ID 优先于序号，兼容绕过中间段后的缓存。"""
+    *,
+    allow_partial: bool = False,
+) -> tuple[list[MiniMaxH3SequenceSegment], list[str]]:
+    """读取当前有效段落；节点 ID 优先于序号，兼容绕过中间段后的缓存。
+
+    ``allow_partial=True``（抽卡确认合成）时，缺失的段落不再报错，
+    而是从结果里跳过并在返回的 ``missing`` 标签列表里列出，
+    支持“只生成了前几段 / 只抽了 1、3、5、7 段”的任意片段合成。
+    """
     requested_indices = _sequence_normalize_int_list(
         segment_indices,
         label="抽卡缓存段落序号",
@@ -14848,6 +15386,7 @@ def _sequence_cache_read_chain(
             for key, value in _SEQUENCE_LIVE_CACHE.items()
             if key[0] == str(scope) and key[1] == str(chain_key)
         ]
+    missing: list[str] = []
     if requested_nodes:
         by_node: dict[str, MiniMaxH3SequenceSegment] = {}
         for _index, value in scoped:
@@ -14855,24 +15394,26 @@ def _sequence_cache_read_chain(
             if node_id:
                 by_node[node_id] = value
         missing_nodes = [node_id for node_id in requested_nodes if node_id not in by_node]
-        if missing_nodes:
+        if missing_nodes and not allow_partial:
             raise ValueError(
                 "抽卡缓存缺少这些有效段落节点："
                 f"{'、'.join(missing_nodes)}。请先完整运行一次当前有效段落链。"
             )
-        chain = [by_node[node_id] for node_id in requested_nodes]
+        missing.extend(f"节点 {node_id}" for node_id in missing_nodes)
+        chain = [by_node[node_id] for node_id in requested_nodes if node_id in by_node]
     elif requested_indices:
         by_index = {int(index): value for index, value in scoped}
         missing_indices = [
             index for index in requested_indices if index not in by_index
         ]
-        if missing_indices:
+        if missing_indices and not allow_partial:
             raise ValueError(
                 "抽卡缓存缺少这些段落："
                 f"{'、'.join(str(index) for index in missing_indices)}。"
                 "请先完整运行一次当前有效段落链。"
             )
-        chain = [by_index[index] for index in requested_indices]
+        missing.extend(f"第 {index} 段" for index in missing_indices)
+        chain = [by_index[index] for index in requested_indices if index in by_index]
     else:
         entries = sorted(
             (
@@ -14885,7 +15426,16 @@ def _sequence_cache_read_chain(
         chain = [value for _index, value in entries]
     if not chain:
         raise ValueError("没有找到这条段落链的抽卡缓存，请先完整运行一次，或直接连接最后一段的 segment")
-    if requested_nodes:
+    if allow_partial:
+        # 部分 / 稀疏合成：只校验序号为正、不重复、按序递增，不要求覆盖整条链。
+        actual = [int(item.index) for item in chain]
+        if any(index <= 0 for index in actual):
+            raise ValueError("「视频段落」链包含无效段落序号")
+        if len(set(actual)) != len(actual):
+            raise ValueError("「视频段落」链包含重复段落序号")
+        if actual != sorted(actual):
+            raise ValueError("「视频段落」链顺序错误，应按段落序号递增")
+    elif requested_nodes:
         # Bypassing a leading paragraph renumbers the effective runtime chain
         # (for example UI slots 2,3,4 execute as runtime slots 1,2,3). Node IDs
         # are the stable identity; UI slot numbers are only a legacy fallback.
@@ -14903,16 +15453,144 @@ def _sequence_cache_read_chain(
             expected_indices=expected,
             label="抽卡缓存段落链",
         )
-    if int(expected_count or 0) > 0 and len(chain) != int(expected_count):
+    if int(expected_count or 0) > 0 and len(chain) != int(expected_count) and not allow_partial:
         raise ValueError(
             f"抽卡缓存只找到 {len(chain)} 段，当前工作流需要 {int(expected_count)} 段完整结果"
         )
-    return chain
+    return chain, missing
 
 
 def _sequence_cache_revision(scope: str, chain_key: str) -> int:
     with _SEQUENCE_LIVE_CACHE_LOCK:
         return int(_SEQUENCE_LIVE_CACHE_REVISIONS.get((str(scope), str(chain_key)), 0))
+
+
+def _sequence_resolve_partial_chain(
+    scope: str,
+    chain_key: str,
+    expected_count: int,
+    segment_indices: Any,
+    segment_node_ids: Any,
+    directory: Any,
+) -> tuple[list[MiniMaxH3SequenceSegment], list[str], bool]:
+    """解析当前可合成的段落：内存缓存优先，缺失段按序号从磁盘分段 MP4 兜底。
+
+    返回 ``(chain, missing_labels, disk_recovery)``。
+    ``disk_recovery=True`` 表示内存缓存已空（重启 / 蓝屏崩溃后），整链都来自
+    落盘的分段 MP4，合成走 ffmpeg concat 兜底，不再走 VAE 解码与整片二采。
+    """
+    requested_indices = _sequence_normalize_int_list(
+        segment_indices, label="抽卡缓存段落序号"
+    )
+    memory_chain: list[MiniMaxH3SequenceSegment] = []
+    memory_missing: list[str] = []
+    try:
+        memory_chain, memory_missing = _sequence_cache_read_chain(
+            scope,
+            chain_key,
+            expected_count,
+            segment_indices,
+            segment_node_ids,
+            allow_partial=True,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "抽卡缓存" not in message and "没有找到这条段落链" not in message:
+            raise
+        memory_chain = []
+
+    memory_by_index = {int(item.index): item for item in memory_chain}
+    if not requested_indices:
+        if memory_chain:
+            requested_indices = [int(item.index) for item in memory_chain]
+        elif int(expected_count or 0) > 0:
+            requested_indices = list(range(1, int(expected_count) + 1))
+
+    resolved_directory = _sequence_segment_output_directory(directory)
+    disk_map = _sequence_scan_disk_segments(resolved_directory, requested_indices or None)
+
+    chain: list[MiniMaxH3SequenceSegment] = []
+    still_missing: list[str] = []
+    for index in requested_indices:
+        hit = memory_by_index.get(index)
+        if hit is not None:
+            chain.append(hit)
+            continue
+        disk_path = disk_map.get(index)
+        if disk_path:
+            chain.append(
+                MiniMaxH3SequenceSegment(
+                    config=None,
+                    sample=None,
+                    index=index,
+                    disk_path=disk_path,
+                    cache_scope=str(scope),
+                    chain_key=str(chain_key),
+                )
+            )
+            continue
+        still_missing.append(f"第 {index} 段")
+
+    if not requested_indices:
+        for item in memory_chain:
+            if int(item.index) not in {int(seg.index) for seg in chain}:
+                chain.append(item)
+    chain.sort(key=lambda item: int(item.index))
+
+    missing_labels: list[str] = []
+    # 序号缺失标签若已被磁盘兜底段补上就不再列出；节点标签无法映射序号，保留。
+    memory_node_missing = [label for label in memory_missing if not label.startswith("第 ")]
+    for label in [*memory_node_missing, *still_missing]:
+        if label not in missing_labels:
+            missing_labels.append(label)
+
+    if not chain:
+        raise ValueError(
+            "抽卡缓存和分段目录里都没有可合成的段落"
+            f"（缺失：{'、'.join(missing_labels) if missing_labels else '未知'}）。"
+            "请先生成需要的段落，或确认全局节点的「分段视频保存路径」下保留了分段 MP4。"
+        )
+
+    disk_recovery = (
+        not memory_chain
+        and bool(chain)
+        and all(getattr(seg, "disk_path", "") for seg in chain)
+    )
+    return chain, missing_labels, disk_recovery
+
+
+def _sequence_concat_disk_segments(paths: list[str]) -> Any:
+    """把落盘的分段 MP4 按顺序直接拼成成片（重启 / 崩溃恢复兜底，不走 VAE 解码）。"""
+    if not paths:
+        raise ValueError("磁盘恢复合成没有可用的分段视频")
+    temp_root = folder_paths.get_temp_directory()
+    os.makedirs(temp_root, exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="minimax_h3_disk_recover_", dir=temp_root)
+    list_path = os.path.join(temp_dir, "concat.txt")
+    output_path = os.path.join(temp_dir, "recovered.mp4")
+    with open(list_path, "w", encoding="utf-8") as handle:
+        for path in paths:
+            escaped = os.path.abspath(path).replace("'", "'\\''")
+            handle.write(f"file '{escaped}'\n")
+    args = [
+        _segment_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error",
+        "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_path,
+        "-map", "0:v:0?", "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-c:a", "aac",
+        "-movflags", "+faststart", output_path,
+    ]
+    process = subprocess.run(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    if process.returncode != 0:
+        detail = (process.stderr or process.stdout or "").strip()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise RuntimeError(f"FFmpeg 磁盘恢复拼接失败：{detail[-2000:]}")
+    video = InputImpl.VideoFromFile(output_path)
+    setattr(video, "_h3_stream_temp_dir", temp_dir)
+    weakref.finalize(video, _segment_cleanup_temp_dir, temp_dir)
+    return video
 
 
 def _sequence_same_audio(left: Any, right: Any) -> bool:
@@ -15128,9 +15806,45 @@ class MiniMaxH3EasySequenceGlobal:
                         ),
                     },
                 ),
+                # 放在最后一位：老工作流里全局设置按位置存值，新控件追加在末尾不会顶错行。
+                "soundtrack_override": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "共享音轨贴轨：开启后，素材库里那条音频贯穿整条段落链——"
+                            "每段采样不再把它当参考音频（省掉音频参考编码和每步注意力），"
+                            "最终合成直接按整条时间轴把这条原曲贴进成片；各段模型生成的对白/音效不再进成片。"
+                            "关闭（默认）= 维持原来的生成音频流程。需要画面跟声音对口型的对白场景请保持关闭。"
+                        ),
+                    },
+                ),
+                # 放在最后一位：老工作流里全局设置按位置存值，新控件追加在末尾不会顶错行。
+                "cfg": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 30.0,
+                        "step": 0.1,
+                        "tooltip": (
+                            "正/负提示词引导强度，所有段落共用。1.0 = 只跑正向条件（旧版行为，最快）；"
+                            "大于 1 且接了「negative」才启用真 CFG，每步多跑一遍模型，速度约减半。"
+                        ),
+                    },
+                ),
             },
             "optional": {
                 "model": ("MODEL",),
+                "negative": (
+                    "CONDITIONING",
+                    {
+                        "tooltip": (
+                            "可选。负向条件（要排除的内容），所有段落共用；"
+                            "配上 cfg > 1 才真正生效。不接就按单条件跑。"
+                        ),
+                    },
+                ),
                 "sampler": (
                     "SAMPLER",
                     {
@@ -15162,6 +15876,8 @@ class MiniMaxH3EasySequenceGlobal:
             "keep_full",
             "segment_output_directory",
             "segment_cleanup_policy",
+            "soundtrack_override",
+            "cfg",
             "sampler", "sigmas",
         )
         return "|".join(str(kwargs.get(key, "")) for key in keys)
@@ -15190,7 +15906,10 @@ class MiniMaxH3EasySequenceGlobal:
         keep_full=True,
         segment_output_directory="",
         segment_cleanup_policy=SEQUENCE_SEGMENT_CLEANUP_PROMPT,
+        soundtrack_override=False,
+        cfg=1.0,
         model=None,
+        negative=None,
         sampler=None,
         sigmas=None,
     ):
@@ -15254,6 +15973,9 @@ class MiniMaxH3EasySequenceGlobal:
             sigmas=sigmas,
             segment_output_directory=resolved_segment_directory,
             segment_cleanup_policy=resolved_cleanup_policy,
+            soundtrack_override=bool(soundtrack_override),
+            negative=negative,
+            cfg=min(30.0, max(0.0, float(cfg if cfg is not None else 1.0))),
         )
         print(
             f"[MiniMax H3 Aicg] 顺序生成全局设置：{config.width}x{config.height}"
@@ -15266,8 +15988,29 @@ class MiniMaxH3EasySequenceGlobal:
             f"分段保存「{config.segment_output_directory}」；"
             f"分段清理「{config.segment_cleanup_policy}」；"
             f"外部采样器「{'已连接' if config.sampler is not None else '未连接'}」；"
-            f"外部 Sigmas「{'已连接' if config.sigmas is not None else '未连接'}」。"
+            f"外部 Sigmas「{'已连接' if config.sigmas is not None else '未连接'}」；"
+            f"共享音轨贴轨「{'开' if config.soundtrack_override else '关'}」。"
         )
+        # 非 16G 档会主动降级（压画布 / 卸编码器 / 强制 latent 衔接），
+        # 明确打成警告，不让用户以为这些限制是自己的设置丢了。
+        if vram_profile.tier != VRAM_TIER_16:
+            degraded = []
+            if vram_profile.max_resolution:
+                degraded.append(f"画布上限压到 {vram_profile.max_resolution}")
+            if not vram_profile.allow_rgb_handoff:
+                degraded.append("衔接只能用「尾帧续写（latent）」，选 RGB 会被改掉")
+            if vram_profile.unload_encoder_after_conditioning:
+                degraded.append("采样前把文本编码器放回内存")
+            if vram_profile.unload_before_decode:
+                degraded.append("解码前把主干请出显存")
+            if vram_profile.preview_interval_min > 1:
+                degraded.append(f"采样预览间隔至少 {vram_profile.preview_interval_min} 步")
+            print(
+                f"[MiniMax H3 Aicg][警告] 显存档位「{vram_profile.label}」会主动降级："
+                f"{'；'.join(degraded)}。这不是报错，是这一档的省显存策略；"
+                "想要全功能就把「显存档位」调到 16G。",
+                flush=True,
+            )
         return (config,)
 
 
@@ -15362,6 +16105,28 @@ class MiniMaxH3EasySequenceSegment:
             "INT",
             {"default": 0, "min": 0, "max": 100000, "hidden": True},
         )
+        # 放在所有控件最后：旧工作流存的是前 12 个值，第 13 个走默认值，不会错位。
+        optional["inherit_previous_media"] = (
+            "BOOLEAN",
+            {
+                "default": True,
+                "tooltip": (
+                    "本段没填素材时，是否沿用上一段用过的素材。默认开启（与旧版行为一致）。"
+                    "关掉后，本段没填素材就按纯文字出片，不会再悄悄借用上一段的参考图/视频/音频。"
+                ),
+            },
+        )
+        # 同样放在最后一位：接上「分段提示词解析」的「全部分段」，本段按序号自动取自己那一段。
+        optional["prompt_segments"] = (
+            PROMPT_SEGMENTS_TYPE,
+            {
+                "tooltip": (
+                    "可选。接「AICG3D 分段提示词解析」的「全部分段」输出：第 1 段取第 1 条、"
+                    "第 2 段取第 2 条……提示词会自动覆盖节点里的手写内容，秒数按解析节点的「秒数模式」给。"
+                    "分段不够长时，本段退回用手写提示词并打日志。"
+                ),
+            },
+        )
         return {
             "required": {
                 "prompt": ("STRING", {"multiline": True, "dynamicPrompts": True, "default": ""}),
@@ -15373,10 +16138,13 @@ class MiniMaxH3EasySequenceSegment:
                     "INT",
                     {
                         "default": 0,
-                        "min": 0,
+                        "min": -1,
                         "max": 4294967295,
                         "control_after_generate": True,
-                        "tooltip": "这一段自己的噪声种子；0 = 每次随机。",
+                        "tooltip": (
+                            "这一段自己的噪声种子；0 或 -1 = 每次随机。"
+                            "本次实际用到的种子会打在采样日志「seed=…」里，复制回来即可复现同一段。"
+                        ),
                     },
                 ),
                 "guide_frame_idx": (
@@ -15577,6 +16345,8 @@ class MiniMaxH3EasySequenceSegment:
         draw_previous_chain_key="",
         draw_previous_node_id="",
         draw_previous_index=0,
+        inherit_previous_media=True,
+        prompt_segments=None,
         extra_pnginfo=None,
         unique_id=None,
         **kwargs,
@@ -15640,6 +16410,37 @@ class MiniMaxH3EasySequenceSegment:
         )
         chain_key = chain_key or f"segment:{index}"
         position = index - 1
+        # 「AICG3D 分段提示词解析」的「全部分段」可以直接接进来：
+        # 本段按自己的序号取对应那一段，秒数按解析节点的「秒数模式」给。
+        if prompt_segments is not None:
+            from aicg3d.prompt_split import AICG3DPromptSegments
+
+            if not isinstance(prompt_segments, AICG3DPromptSegments):
+                raise ValueError(
+                    "prompt_segments 只能接「AICG3D 分段提示词解析」的「全部分段」输出"
+                )
+            picked_text = prompt_segments.text_for(index)
+            if picked_text is None:
+                print(
+                    f"[MiniMax H3 Aicg] 视频段落 {index}：分段结果只有 {len(prompt_segments)} 段，"
+                    f"没有第 {index} 段，本段改用手写提示词。",
+                    flush=True,
+                )
+            else:
+                prompt = picked_text
+                picked_seconds = prompt_segments.seconds_for(index)
+                if picked_seconds is not None:
+                    seconds = float(min(max(float(picked_seconds), MIN_SECONDS), MAX_SECONDS))
+                print(
+                    f"[MiniMax H3 Aicg] 视频段落 {index}：提示词取自分段解析第 "
+                    f"{index}/{len(prompt_segments)} 段"
+                    + (
+                        f"，秒数 {float(seconds):.1f}s。"
+                        if picked_seconds is not None
+                        else "，秒数保持节点设置。"
+                    ),
+                    flush=True,
+                )
         # 这一段在整条时间轴上的起点：前面每一段交付的帧数之和。
         timeline_start = 0 if previous_segment is None else (
             int(previous_segment.timeline_start) + int(previous_segment.sample.delivery_frames)
@@ -15654,7 +16455,7 @@ class MiniMaxH3EasySequenceSegment:
             # 显存紧张的档位不跑 RGB 尾帧：那一档每段都要先整段解码一次，按 latent 续写更稳。
             continuity_mode = CONTEXT_CONTINUITY_LATENT
             print(
-                f"[MiniMax H3 Aicg] 视频段落 {index}：显存档位「{vram.label}」把衔接方式从"
+                f"[MiniMax H3 Aicg][警告] 视频段落 {index}：显存档位「{vram.label}」把衔接方式从"
                 "「尾帧画面（RGB）」降成「尾帧续写（latent）」；想用 RGB 就把档位调高。"
             )
         context_length = _segment_context_frame_count_for_mode(config.context_frames, continuity_mode)
@@ -15688,12 +16489,45 @@ class MiniMaxH3EasySequenceSegment:
             if not isinstance(inline_bundle, MiniMaxH3MediaBundle):
                 raise ValueError("视频段落的内嵌资源库状态无法解析")
             inline_items = list(inline_bundle.items)
-        # 当前段的独立资源库优先；没填独立资源时，继续沿用外接资源库或上一段素材。
-        items = inline_items if inline_items else connected_items
-        # 没填内嵌资源时沿用外接资源库或上一段素材；提示词里没写标签时两边拿到的一致。
-        if not items and previous_segment is not None:
+        # 本段素材来源按顺序三选一，**每一级都会打日志**，不再静默回落：
+        #   ① 本段内嵌资源库（inline_media_state）
+        #   ② 外接资源库 Bundle（media）
+        #   ③ 上一段用过的素材（受 inherit_previous_media 开关控制）
+        inherit_flag = inherit_previous_media
+        if isinstance(inherit_flag, str):
+            inherit_flag = inherit_flag.strip().lower() not in {"0", "false", "no", "off", ""}
+        else:
+            inherit_flag = bool(inherit_flag)
+        if inline_items:
+            items = list(inline_items)
+            media_source = "本段内嵌资源库"
+            if connected_items:
+                print(
+                    f"[MiniMax H3 Aicg] 视频段落 {index}：本段有内嵌素材 {len(inline_items)} 个，"
+                    f"外接资源库的 {len(connected_items)} 个本次不用（内嵌优先）。",
+                    flush=True,
+                )
+        elif connected_items:
+            items = list(connected_items)
+            media_source = "外接资源库"
+        elif previous_segment is not None and inherit_flag:
             previous_sample = previous_segment.sample
             items = list(previous_sample.source_media or previous_sample.media or ())
+            media_source = "沿用上一段素材"
+            print(
+                f"[MiniMax H3 Aicg] 视频段落 {index}：本段没填素材，按「沿用上一段素材」"
+                f"暂用上一段的 {len(items)} 个素材；想断开请在本节点关掉该开关。",
+                flush=True,
+            )
+        else:
+            items = []
+            media_source = "纯文字（无参考素材）"
+            if previous_segment is not None:
+                print(
+                    f"[MiniMax H3 Aicg] 视频段落 {index}：本段没填素材，"
+                    "且「沿用上一段素材」已关闭，本段按纯文字出片。",
+                    flush=True,
+                )
         # 往下传的是「本段可用的全部素材」，本段真正用的那几个是提示词标签裁剪之后的结果。
         available_items = list(items)
         prompt_text = str(prompt or "")
@@ -15717,6 +16551,25 @@ class MiniMaxH3EasySequenceSegment:
                 # 没接音频就没有可锁的音轨，直接按普通流程跑，不报错。
                 digital_human = False
 
+        # 共享音轨贴轨（路线 B）：素材库里那条音频不当参考，改当整条链的成片音轨——
+        # 采样段不带音频参考（省掉音频 VAE 编码和每步音频参考注意力），合成时按时间轴贴原曲。
+        soundtrack_override = bool(getattr(config, "soundtrack_override", False)) and not digital_human
+        if soundtrack_override:
+            shared_audio = next((item for item in items if item.media_type == "audio"), None)
+            if shared_audio is not None:
+                source_audio = _normalize_audio_payload(shared_audio.value, f"视频段落 {index}")
+                items = [item for item in items if item.media_type != "audio"]
+                # 贴轨音轨不进参考条件，提示词里的 <Audio N> 标签一起去掉，
+                # 否则模型会收到一条没有对应参考的音频标签。
+                prompt_text = re.sub(r"<Audio\s+\d+>", "", prompt_text, flags=re.IGNORECASE)
+                print(
+                    f"[MiniMax H3 Aicg] 视频段落 {index}：共享音轨贴轨，"
+                    f"成片音轨 {float(source_audio['waveform'].shape[-1]) / float(source_audio['sample_rate']):.2f}s，"
+                    "本段采样不带音频参考。"
+                )
+            else:
+                soundtrack_override = False
+
         active_voice_cast, active_voice_ids = _resolve_sequence_voice_cast(
             prompt_text, voice_cast, previous_segment
         )
@@ -15727,7 +16580,19 @@ class MiniMaxH3EasySequenceSegment:
             forced_role_ids=active_voice_ids,
         )
         if items:
-            items, prompt_text = bind_reference_media(prompt_text, items)
+            items, prompt_text = bind_reference_media(
+                prompt_text, items, f"视频段落 {index}"
+            )
+            media_used = {
+                kind: sum(1 for item in items if item.media_type == kind)
+                for kind in ("image", "video", "audio")
+            }
+            print(
+                f"[MiniMax H3 Aicg] 视频段落 {index}：素材来源「{media_source}」"
+                f"（本段可用 {len(available_items)} 个），提示词实际引用 "
+                f"{media_used['image']} 图 / {media_used['video']} 视频 / {media_used['audio']} 音频。",
+                flush=True,
+            )
         if items:
             _sync_reference_video_cache_scope(items)
             _validate_reference_media(items, f"视频段落 {index}")
@@ -15771,8 +16636,8 @@ class MiniMaxH3EasySequenceSegment:
             _segment_motion_context_audio_index(audio_context_reference, context_length),
         )
 
-        # 数字人：把这一段对应的驱动音频切片锁进 AV latent（音频流 noise_mask=0，
-        # 采样不会去噪它），生成的画面就跟着这条音轨走。
+        # 锁定音轨（数字人 / 共享音轨贴轨）：把这一段对应的音轨切片锁进 AV latent
+        # （音频流 noise_mask=0，采样不会去噪它），画面跟着这条音轨走，合成时也用这条原曲。
         if source_audio is not None:
             source_audio_reference = _segment_source_audio_reference(
                 bundle,
@@ -15900,6 +16765,8 @@ class MiniMaxH3EasySequenceSegment:
                     min(int(done or 0), sampling_steps), sampling_steps
                 ),
                 on_preview=on_preview,
+                cfg=getattr(config, "cfg", 1.0),
+                negative=getattr(config, "negative", None),
             )
             video_stream, audio_stream = _segment_latent_streams(sampled)
             continuity_video_stream = video_stream
@@ -15920,6 +16787,7 @@ class MiniMaxH3EasySequenceSegment:
                 source_media=tuple(available_items),
                 active_voice_ids=active_voice_ids,
                 motion_context_tail_latent=motion_context_tail_latent,
+                seconds=float(seconds),
             )
             del sampled, video_stream, audio_stream
             print(
@@ -16014,6 +16882,7 @@ class MiniMaxH3EasySequenceCombine:
                 "cache_segment_indices": ("STRING", {"default": "", "hidden": True}),
                 "cache_segment_nodes": ("STRING", {"default": "", "hidden": True}),
                 "cache_chain_key": ("STRING", {"default": "", "hidden": True}),
+                "cache_segment_directory": ("STRING", {"default": "", "hidden": True}),
             },
             "hidden": {
                 "extra_pnginfo": "EXTRA_PNGINFO",
@@ -16031,6 +16900,7 @@ class MiniMaxH3EasySequenceCombine:
         cache_segment_count=0,
         cache_segment_indices="",
         cache_segment_nodes="",
+        cache_segment_directory="",
         extra_pnginfo=None,
         **kwargs,
     ):
@@ -16088,28 +16958,46 @@ class MiniMaxH3EasySequenceCombine:
         cache_segment_count=0,
         cache_segment_indices="",
         cache_segment_nodes="",
+        cache_segment_directory="",
         extra_pnginfo=None,
         _defer_segment_cleanup=False,
         **kwargs,
     ):
         use_cache_only = cache_only is True or str(cache_only).strip().lower() in {"1", "true", "yes", "on"}
+        recovery_mode = False
         if use_cache_only:
             scope = _sequence_runtime_scope(extra_pnginfo, cache_scope)
             chain_key = str(cache_chain_key or "").strip()
             if not chain_key:
                 raise ValueError("抽卡缓存合成缺少段落链标识，请从连接好的最终合成节点重新运行")
             expected_count = int(cache_segment_count or 0)
-            chain = _sequence_cache_read_chain(
+            chain, missing, recovery_mode = _sequence_resolve_partial_chain(
                 scope,
                 chain_key,
                 expected_count,
                 cache_segment_indices,
                 cache_segment_nodes,
+                cache_segment_directory,
             )
-            if expected_count > 0 and len(chain) != expected_count:
+            # 混合链（内存段 + 磁盘段）v1 不做跨路径拼接：保留内存段，磁盘兜底段跳过。
+            memory_items = [item for item in chain if not getattr(item, "disk_path", "")]
+            disk_items = [item for item in chain if getattr(item, "disk_path", "")]
+            if disk_items and memory_items:
+                skipped = [f"第 {item.index} 段" for item in disk_items]
+                print(f"[MiniMax H3 Aicg] 内存段与磁盘段混合，本次仅合成内存段，跳过：{'、'.join(skipped)}")
+                chain = memory_items
+                missing = [*missing, *skipped]
+                recovery_mode = False
+            if not chain:
                 raise ValueError(
-                    f"抽卡缓存只找到 {len(chain)} 段，当前工作流需要 {expected_count} 段完整结果；"
-                    "请先完整运行一次所有段落，再进行单段抽卡和最终合成。"
+                    "抽卡缓存和分段目录里都没有可合成的段落"
+                    f"（缺失：{'、'.join(missing) if missing else '未知'}）。"
+                    "请先生成需要的段落，或确认全局节点的「分段视频保存路径」下保留了分段 MP4。"
+                )
+            if missing:
+                print(
+                    f"[MiniMax H3 Aicg] 部分段落未生成，已跳过：{'、'.join(missing)}；"
+                    f"本次合成 {len(chain)} 段。"
                 )
         else:
             if final_segment is None:
@@ -16126,6 +17014,50 @@ class MiniMaxH3EasySequenceCombine:
                 or getattr(chain[0], "node_id", "")
                 or ""
             ).strip()
+
+        # 磁盘恢复分支：内存缓存已空（重启 / 蓝屏崩溃后），整链来自落盘分段 MP4，
+        # 直接 ffmpeg 拼接，不走 VAE 解码、跨段曝光锁定与整片二采。
+        if recovery_mode:
+            disk_paths = [getattr(item, "disk_path", "") for item in chain]
+            stream_video = _sequence_concat_disk_segments(disk_paths)
+            seam_report = (
+                f"磁盘恢复合成：从落盘分段 MP4 直接拼接 {len(chain)} 段"
+                f"（序号 {', '.join(str(item.index) for item in chain)}）；"
+                "未做跨段曝光锁定与整片二采，需要高清成片请完整重跑一次段落链。"
+            )
+            saved_file = ""
+            saved_subfolder = ""
+            video = stream_video
+            try:
+                saved_file, saved_subfolder = cls._save_video(stream_video, filename_prefix)
+                video = InputImpl.VideoFromFile(
+                    os.path.join(folder_paths.get_output_directory(), saved_subfolder, saved_file)
+                )
+                print(
+                    f"[MiniMax H3 Aicg] 磁盘恢复合成完成：{len(chain)} 段 -> "
+                    f"output/{saved_subfolder + '/' if saved_subfolder else ''}{saved_file}"
+                )
+            except Exception as exc:
+                print(f"[MiniMax H3 Aicg] 磁盘恢复结果保存失败（已忽略，视频仍在本条线上）：{exc}")
+            ui = {}
+            if saved_file:
+                ui = {
+                    "images": [{
+                        "filename": saved_file,
+                        "subfolder": saved_subfolder,
+                        "type": "output",
+                    }],
+                    "animated": (True,),
+                }
+            return {
+                "ui": ui,
+                "result": (
+                    video,
+                    os.path.join(saved_subfolder, saved_file) if saved_file else "",
+                    seam_report,
+                ),
+            }
+
         config = chain[0].config
         bundle = config.bundle
         if not isinstance(bundle, MiniMaxH3Bundle):
@@ -16143,10 +17075,36 @@ class MiniMaxH3EasySequenceCombine:
             })
             samples.append(sample)
 
-        # 数字人（锁定音频）：整条链共用素材库里那一条驱动音轨，
-        # 成片直接用它（与每段锁进 latent 的是同一条），逐段解码时就不写各段生成的音频。
+        # 整链长度核对：名义秒数（各段界面设置之和）vs 实际交付帧数。
+        # 「保完整」会把每段对齐到 17k+5 网格，成片比界面秒数长一点，这里一次讲清。
+        fps_value = float(config.fps or h3.FPS) or float(h3.FPS)
+        nominal_seconds = sum(float(getattr(item, "seconds", 0.0) or 0.0) for item in samples)
+        delivered_frames_total = sum(
+            int(item.output_frames or item.delivery_frames) for item in samples
+        )
+        delivered_seconds = delivered_frames_total / fps_value if fps_value else 0.0
+        if nominal_seconds > 0:
+            delta_seconds = delivered_seconds - nominal_seconds
+            print(
+                f"[MiniMax H3 Aicg] 成片总长：名义 {nominal_seconds:.1f}s -> 交付 "
+                f"{delivered_seconds:.1f}s（{'+' if delta_seconds >= 0 else ''}{delta_seconds:.1f}s，"
+                f"{len(samples)} 段，共 {delivered_frames_total} 帧 @{fps_value:g}fps）。"
+                + (
+                    "多出的部分是「保完整」保留的对齐尾帧；想严格等于界面秒数就关掉它。"
+                    if delta_seconds > 0.05
+                    else ""
+                ),
+                flush=True,
+            )
+
+        # 锁定音轨（数字人）或共享音轨贴轨：整条链共用素材库里那一条音频，
+        # 成片直接用它，逐段解码时就不写各段生成的音频。
         source_audio = None
-        if str(config.audio_mode or CONTEXT_AUDIO_GENERATED) == CONTEXT_AUDIO_DIGITAL_HUMAN:
+        use_shared_track = (
+            str(config.audio_mode or CONTEXT_AUDIO_GENERATED) == CONTEXT_AUDIO_DIGITAL_HUMAN
+            or bool(getattr(config, "soundtrack_override", False))
+        )
+        if use_shared_track:
             for item in chain:
                 candidate = item.source_audio
                 if not (isinstance(candidate, Mapping) and isinstance(candidate.get("waveform"), torch.Tensor)):
@@ -16154,16 +17112,16 @@ class MiniMaxH3EasySequenceCombine:
                 if source_audio is None:
                     source_audio = candidate
                     continue
-                # 每段的画面都是按自己那一条音轨切片锁定采样的，整条链混用两条音频
+                # 每段的画面都是按自己那一条音轨切片采样的，整条链混用两条音频
                 # 会让后半段的画面和最终音轨对不上，这里直接拦住。
                 if not _sequence_same_audio(source_audio, candidate):
                     raise ValueError(
-                        "数字人（锁定音频）模式下整条段落链必须共用同一条驱动音频，"
+                        "锁定音轨 / 共享音轨贴轨模式下整条段落链必须共用同一条音频，"
                         "现在链上出现了两条不同的音频。请把这些段落接到同一个素材库，"
-                        "或把音频模式切回「生成音频」。"
+                        "或关闭共享音轨贴轨、把音频模式切回「生成音频」。"
                     )
             if source_audio is None:
-                print("[MiniMax H3 Aicg] 数字人模式没有找到驱动音轨，拼接时沿用各段生成的音频。")
+                print("[MiniMax H3 Aicg] 没有找到可用音轨，拼接时沿用各段生成的音频。")
 
         plan = {
             "bundle": bundle,

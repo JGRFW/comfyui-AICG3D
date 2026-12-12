@@ -1038,6 +1038,41 @@ export function skillSelectOptions() {
 
 export { app, api, openPalette };
 
+/* ------------------------------ 启动自检 ------------------------------ */
+
+/* 加载诊断：后端有子模块失败、或装了同类插件时，在界面上说一次。
+   以前这些信息只在控制台，用户看到的是「节点少了/面板没了」却不知道原因。 */
+let diagnosticsShown = false;
+
+async function runDiagnostics() {
+    if (diagnosticsShown) return;
+    diagnosticsShown = true;
+    let info;
+    try {
+        info = await fetchJson("/aicg3d/api/meta");
+    } catch (error) {
+        console.warn("[AICG3D] 元信息读取失败（后端路由可能没注册成功）", error);
+        return;
+    }
+    const version = String(info?.version || "");
+    globalThis.__AICG3D_VERSION__ = version;
+    console.info(`[AICG3D] v${version}${info?.python ? ` · Python ${info.python}` : ""}`);
+
+    const errors = Array.isArray(info?.load_errors) ? info.load_errors : [];
+    const conflicts = Array.isArray(info?.conflicts) ? info.conflicts : [];
+    if (!errors.length && !conflicts.length) return;
+    try {
+        if (sessionStorage.getItem("aicg3d.diagnostics") === "1") return;
+        sessionStorage.setItem("aicg3d.diagnostics", "1");
+    } catch (error) { /* 隐私模式下没有 sessionStorage，照常提示一次 */ }
+    if (errors.length) {
+        toast(`AICG3D 有子模块加载失败：${errors.join("、")}；画布上的「AICG3D 加载报告」节点里有完整原因。`, "error");
+    }
+    if (conflicts.length) {
+        toast(`检测到同类插件同时启用：${conflicts.join("、")}，同名节点可能互相顶掉，建议只保留一个。`, "warn");
+    }
+}
+
 /* ------------------------------ 全局注册 ------------------------------ */
 globalThis.AICG3D = {
     ensureTheme,
@@ -1053,11 +1088,13 @@ globalThis.AICG3D = {
     markWidgetHidden,
     autoHideWidgets,
     refreshVueWidgets,
+    runDiagnostics,
 };
 
 app.registerExtension({
     name: "AICG3D.Core",
     setup() {
         ensureTheme();
+        runDiagnostics().catch(() => {});
     },
 });

@@ -145,7 +145,7 @@ def test_cache_chain_ignores_disconnected_stale_tail() -> None:
         for index in range(1, 5):
             _SEQUENCE_LIVE_CACHE[(scope, chain_key, index)] = SimpleNamespace(index=index)
     try:
-        chain = _sequence_cache_read_chain(scope, chain_key, 3)
+        chain, _ = _sequence_cache_read_chain(scope, chain_key, 3)
         assert [item.index for item in chain] == [1, 2, 3]
     finally:
         with _SEQUENCE_LIVE_CACHE_LOCK:
@@ -196,7 +196,7 @@ def test_cache_chain_reads_exact_effective_nodes_after_bypass() -> None:
         for index, value in values.items():
             _SEQUENCE_LIVE_CACHE[(scope, chain_key, index)] = value
     try:
-        chain = _sequence_cache_read_chain(
+        chain, _ = _sequence_cache_read_chain(
             scope,
             chain_key,
             len(values),
@@ -224,7 +224,7 @@ def test_cache_chain_uses_node_ids_when_runtime_slots_are_renumbered() -> None:
         for index, value in values.items():
             _SEQUENCE_LIVE_CACHE[(scope, chain_key, index)] = value
     try:
-        chain = _sequence_cache_read_chain(
+        chain, _ = _sequence_cache_read_chain(
             scope,
             chain_key,
             len(values),

@@ -1,3 +1,4 @@
+from __future__ import annotations
 import random
 from math import ceil
 import torch

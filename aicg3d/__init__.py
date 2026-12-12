@@ -4,4 +4,5 @@
 
 # -*- coding: utf-8 -*-
 """AICG3D 插件公共基础模块：统一技能库、节点注册与前端接口。"""
+from __future__ import annotations
 

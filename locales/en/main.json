@@ -1,5 +1,10 @@
 {
   "nodeCategories": {
-    "AICG3D/H3 集成": "AICG3D/H3 Integration"
+    "AICG3D/H3 集成": "AICG3D/H3 Integration",
+    "AICG3D/H3 工作流": "AICG3D/H3 Workflow",
+    "AICG3D/提示词与 Skill": "AICG3D/Prompt & Skill",
+    "AICG3D/图像与姿势": "AICG3D/Image & Pose",
+    "AICG3D/语音": "AICG3D/Voice",
+    "AICG3D/诊断": "AICG3D/Diagnostics"
   }
 }

@@ -1,45 +1,161 @@
 {
-  "AICG3D_H3IntegrationGH": {
-    "display_name": "MiniMax-H3 Integration (GH)",
+  "AICG3DCompositeStage": {
+    "display_name": "Composite Stage"
+  },
+  "AICG3DMediaStage": {
+    "display_name": "Media Stage"
+  },
+  "AICG3DModelStage": {
+    "display_name": "Model Stage"
+  },
+  "AICG3DPromptSegmentSplit": {
+    "display_name": "Prompt Segment Split"
+  },
+  "AICG3DPromptStage": {
+    "display_name": "Prompt Stage"
+  },
+  "AICG3DSynthStage": {
+    "display_name": "Synth Stage"
+  },
+  "AICG3D_Agent_Brain": {
+    "display_name": "Agent Brain"
+  },
+  "AICG3D_Agent_Brief": {
+    "display_name": "Agent Brief"
+  },
+  "AICG3D_Agent_ImageStage": {
+    "display_name": "Agent Image Stage"
+  },
+  "AICG3D_Agent_Report": {
+    "display_name": "Agent Report"
+  },
+  "AICG3D_Agent_VideoStage": {
+    "display_name": "Agent Video Stage"
+  },
+  "AICG3D_BlenderRender": {
+    "display_name": "Blender Render"
+  },
+  "AICG3D_BuildScene": {
+    "display_name": "Build Scene"
+  },
+  "AICG3D_CardSettingsFive": {
+    "display_name": "Card Settings Five"
+  },
+  "AICG3D_CharacterCardAssetComposer": {
+    "display_name": "Character Card Asset Composer"
+  },
+  "AICG3D_CharacterCardAssetPrompt": {
+    "display_name": "Character Card Asset Prompt"
+  },
+  "AICG3D_CharacterCardGeneratorSingle": {
+    "display_name": "Character Card Generator Single"
+  },
+  "AICG3D_CharacterCardOneClick": {
+    "display_name": "Character Card One Click"
+  },
+  "AICG3D_CharacterCardStudio": {
+    "display_name": "Character Card Studio"
+  },
+  "AICG3D_CharacterSheetSplitter": {
+    "display_name": "Character Sheet Splitter"
+  },
+  "AICG3D_ExtractDepth": {
+    "display_name": "Extract Depth"
+  },
+  "AICG3D_GenSettings": {
+    "display_name": "Gen Settings"
+  },
+  "AICG3D_H3": {
+    "display_name": "H3"
+  },
+  "AICG3D_H3AVDecodeT8GH": {
+    "display_name": "MiniMax H3 AV Decode - T8 (GH)",
     "inputs": {
-      "clip_name": {
-        "name": "CLIP model"
-      },
-      "video_vae_name": {
-        "name": "video VAE"
-      },
-      "audio_vae_name": {
+      "audio_vae": {
         "name": "audio VAE"
       },
-      "aspect": {
-        "name": "aspect ratio",
-        "options": {
-          "adaptive": "adaptive",
-          "16:9": "16:9",
-          "9:16": "9:16",
-          "3:2": "3:2",
-          "2:3": "2:3",
-          "4:3": "4:3",
-          "3:4": "3:4",
-          "1:1": "1:1",
-          "21:9": "21:9"
-        }
+      "av_latent": {
+        "name": "AV latent"
       },
-      "megapixels": {
-        "name": "megapixels"
-      },
-      "prompt_override": {
-        "name": "prompt"
-      },
-      "duration_seconds": {
-        "name": "duration (seconds)"
+      "video_vae": {
+        "name": "video VAE"
       }
     },
     "outputs": {
       "0": {
-        "name": ">"
+        "name": "frames"
+      },
+      "1": {
+        "name": "generated audio"
+      },
+      "2": {
+        "name": "video latent"
+      },
+      "3": {
+        "name": "audio latent"
       }
     }
+  },
+  "AICG3D_H3Accel": {
+    "display_name": "H3 Accel"
+  },
+  "AICG3D_H3AspectRatio": {
+    "display_name": "H3 Aspect Ratio"
+  },
+  "AICG3D_H3CharacterVoiceLibrary": {
+    "display_name": "H3 Character Voice Library"
+  },
+  "AICG3D_H3ContextSegments": {
+    "display_name": "H3 Context Segments"
+  },
+  "AICG3D_H3DualClockT8GH": {
+    "display_name": "MiniMax H3 Dual Clock - T8 (GH)",
+    "inputs": {
+      "av_latent": {
+        "name": "AV latent"
+      },
+      "model": {
+        "name": "model"
+      },
+      "sampler_name": {
+        "name": "sampler"
+      },
+      "scheduler": {
+        "name": "scheduler"
+      },
+      "shift_audio": {
+        "name": "audio shift"
+      },
+      "shift_video": {
+        "name": "video shift"
+      },
+      "steps": {
+        "name": "steps"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "model"
+      },
+      "1": {
+        "name": "sampler"
+      },
+      "2": {
+        "name": "sigmas"
+      }
+    }
+  },
+  "AICG3D_H3FinalHighResUpscale": {
+    "display_name": "H3 Final High Res Upscale"
+  },
+  "AICG3D_H3FinalHighResUpscalePacked": {
+    "display_name": "H3 Final High Res Upscale Packed"
+  },
+  "AICG3D_H3FinalSequenceCombine": {
+    "display_name": "H3 Final Sequence Combine"
+  },
+  "AICG3D_H3FinalSequenceUpscale": {
+    "display_name": "H3 Final Sequence Upscale"
   },
   "AICG3D_H3IntegrationAdapterGH": {
     "display_name": "MiniMax-H3 Adapter (GH)",
@@ -81,70 +197,204 @@
       }
     }
   },
-  "AICG3D_H3DualClockT8GH": {
-    "display_name": "MiniMax H3 Dual Clock - T8 (GH)",
+  "AICG3D_H3IntegrationGH": {
+    "display_name": "MiniMax-H3 Integration (GH)",
     "inputs": {
-      "model": {
-        "name": "model"
+      "aspect": {
+        "name": "aspect ratio",
+        "options": {
+          "16:9": "16:9",
+          "1:1": "1:1",
+          "21:9": "21:9",
+          "2:3": "2:3",
+          "3:2": "3:2",
+          "3:4": "3:4",
+          "4:3": "4:3",
+          "9:16": "9:16",
+          "adaptive": "adaptive"
+        }
       },
-      "av_latent": {
-        "name": "AV latent"
+      "audio_vae_name": {
+        "name": "audio VAE"
       },
-      "steps": {
-        "name": "steps"
+      "clip_name": {
+        "name": "CLIP model"
       },
-      "shift_video": {
-        "name": "video shift"
+      "duration_seconds": {
+        "name": "duration (seconds)"
       },
-      "shift_audio": {
-        "name": "audio shift"
+      "megapixels": {
+        "name": "megapixels"
       },
-      "sampler_name": {
-        "name": "sampler"
+      "prompt_override": {
+        "name": "prompt"
       },
-      "scheduler": {
-        "name": "scheduler"
+      "video_vae_name": {
+        "name": "video VAE"
       }
     },
     "outputs": {
       "0": {
-        "name": "model"
-      },
-      "1": {
-        "name": "sampler"
-      },
-      "2": {
-        "name": "sigmas"
+        "name": ">"
       }
     }
   },
-  "AICG3D_H3AVDecodeT8GH": {
-    "display_name": "MiniMax H3 AV Decode - T8 (GH)",
+  "AICG3D_H3LatentUpscaler3D": {
+    "display_name": "H3 Latent Upscaler 3D"
+  },
+  "AICG3D_H3Loader": {
+    "display_name": "H3 Loader (model + LoRA)"
+  },
+  "AICG3D_H3MediaBridge": {
+    "display_name": "H3 Media Bridge"
+  },
+  "AICG3D_H3MediaLoader": {
+    "display_name": "H3 Media Loader"
+  },
+  "AICG3D_H3MediaSplitter": {
+    "display_name": "H3 Media Splitter"
+  },
+  "AICG3D_H3ModelAdapter": {
+    "display_name": "H3 Model Adapter"
+  },
+  "AICG3D_H3Output": {
+    "display_name": "H3 Output"
+  },
+  "AICG3D_H3PromptSegmentSplit": {
+    "display_name": "H3 Prompt Segment Split"
+  },
+  "AICG3D_H3RenderAdvanced": {
+    "display_name": "H3 Render Advanced"
+  },
+  "AICG3D_H3RenderAdvancedWithModel": {
+    "display_name": "H3 Render Advanced With Model"
+  },
+  "AICG3D_H3RenderPass1": {
+    "display_name": "H3 Render Pass1"
+  },
+  "AICG3D_H3RenderPass2": {
+    "display_name": "H3 Render Pass2"
+  },
+  "AICG3D_H3Sampler": {
+    "display_name": "H3 Sampler"
+  },
+  "AICG3D_H3SamplerAdvanced": {
+    "display_name": "H3 Sampler Advanced"
+  },
+  "AICG3D_H3ScriptBridge": {
+    "display_name": "H3 Script Bridge"
+  },
+  "AICG3D_H3SecondPassConditioning": {
+    "display_name": "H3 Second Pass Conditioning"
+  },
+  "AICG3D_H3SegmentCollect": {
+    "display_name": "H3 Segment Collect"
+  },
+  "AICG3D_H3SegmentCuts": {
+    "display_name": "H3 Segment Cuts"
+  },
+  "AICG3D_H3SegmentDecode": {
+    "display_name": "H3 Segment Decode"
+  },
+  "AICG3D_H3SegmentRefine": {
+    "display_name": "H3 Segment Refine"
+  },
+  "AICG3D_H3SegmentRender": {
+    "display_name": "H3 Segment Render"
+  },
+  "AICG3D_H3SegmentSampleSetup": {
+    "display_name": "H3 Segment Sample Setup"
+  },
+  "AICG3D_H3SegmentSampler": {
+    "display_name": "H3 Segment Sampler"
+  },
+  "AICG3D_H3SegmentStep": {
+    "display_name": "H3 Segment Step"
+  },
+  "AICG3D_H3SelectedVideoContext": {
+    "display_name": "H3 Selected Video Context"
+  },
+  "AICG3D_H3SelfLiftStrategy": {
+    "display_name": "H3 Self Lift Strategy"
+  },
+  "AICG3D_H3SequenceCombine": {
+    "display_name": "H3 Sequence Combine"
+  },
+  "AICG3D_H3SequenceGlobal": {
+    "display_name": "H3 Sequence Global"
+  },
+  "AICG3D_H3SequenceSegment": {
+    "display_name": "H3 Sequence Segment"
+  },
+  "AICG3D_H3WhiteModelRig": {
+    "display_name": "H3 White Model Rig"
+  },
+  "AICG3D_LoadVideo": {
+    "display_name": "Load Video"
+  },
+  "AICG3D_PromptPreset": {
+    "display_name": "AICG3D Prompt Preset",
     "inputs": {
-      "av_latent": {
-        "name": "AV latent"
+      "preset": {
+        "name": "prompt preset",
+        "tooltip": "\"Category | Name\" format; type to filter quickly."
       },
-      "video_vae": {
-        "name": "video VAE"
+      "task": {
+        "name": "task",
+        "tooltip": "Your request. Leave empty to output the preset body only."
       },
-      "audio_vae": {
-        "name": "audio VAE"
+      "task_override": {
+        "name": "task override",
+        "tooltip": "Override the task text from an upstream node."
       }
     },
     "outputs": {
       "0": {
-        "name": "frames"
+        "name": "prompt"
       },
       "1": {
-        "name": "generated audio"
+        "name": "preset ID"
       },
       "2": {
-        "name": "video latent"
-      },
-      "3": {
-        "name": "audio latent"
+        "name": "preset body"
       }
     }
+  },
+  "AICG3D_Qwen21ModelLoader": {
+    "display_name": "Qwen 2.1 Model Loader"
+  },
+  "AICG3D_QwenImage21": {
+    "display_name": "Qwen Image21"
+  },
+  "AICG3D_RecoverHuman": {
+    "display_name": "Recover Human"
+  },
+  "AICG3D_SKILLS_DialogueRecognition": {
+    "display_name": "SKILLS Dialogue Recognition"
+  },
+  "AICG3D_SKILLS_MediaReferences": {
+    "display_name": "SKILLS Media References"
+  },
+  "AICG3D_SKILLS_PromptExpander": {
+    "display_name": "SKILLS Prompt Expander"
+  },
+  "AICG3D_SKILLS_Settings": {
+    "display_name": "SKILLS Settings"
+  },
+  "AICG3D_SKILLS_SkillManager": {
+    "display_name": "SKILLS Skill Manager"
+  },
+  "AICG3D_SKILLS_SkillSelector": {
+    "display_name": "SKILLS Skill Selector"
+  },
+  "AICG3D_SKILLS_ValidateH3Prompt": {
+    "display_name": "SKILLS Validate H3 Prompt"
+  },
+  "AICG3D_SaveVideo": {
+    "display_name": "Save Video"
+  },
+  "AICG3D_SegmentPick": {
+    "display_name": "Segment Pick"
   },
   "AICG3D_SkillLoader": {
     "display_name": "AICG3D Skill Loader",
@@ -174,32 +424,43 @@
       }
     }
   },
-  "AICG3D_PromptPreset": {
-    "display_name": "AICG3D Prompt Preset",
-    "inputs": {
-      "preset": {
-        "name": "prompt preset",
-        "tooltip": "\"Category | Name\" format; type to filter quickly."
-      },
-      "task": {
-        "name": "task",
-        "tooltip": "Your request. Leave empty to output the preset body only."
-      },
-      "task_override": {
-        "name": "task override",
-        "tooltip": "Override the task text from an upstream node."
-      }
-    },
-    "outputs": {
-      "0": {
-        "name": "prompt"
-      },
-      "1": {
-        "name": "preset ID"
-      },
-      "2": {
-        "name": "preset body"
-      }
-    }
+  "AICG3D_SparkTTSClone": {
+    "display_name": "Spark TTS Clone"
+  },
+  "AICG3D_SparkTTSRun": {
+    "display_name": "Spark TTS Run"
+  },
+  "AICG3D_StoryBreakdown": {
+    "display_name": "Story Breakdown"
+  },
+  "AICG3D_StoryboardGenerate": {
+    "display_name": "Storyboard Generate"
+  },
+  "AICG3D_VOSR2Image": {
+    "display_name": "VOSR2 Image"
+  },
+  "AICG3D_VOSR2Loader": {
+    "display_name": "VOSR2 Loader"
+  },
+  "AICG3D_VOSR2Settings": {
+    "display_name": "VOSR2 Settings"
+  },
+  "AICG3D_VOSR2Video": {
+    "display_name": "VOSR2 Video"
+  },
+  "AICG3D_VideoCombine": {
+    "display_name": "Video Combine"
+  },
+  "MiniMaxH3EasyMediaLoader": {
+    "display_name": "H3 Media Loader"
+  },
+  "MiniMaxH3EasySequenceCombine": {
+    "display_name": "H3 Sequence Combine"
+  },
+  "MiniMaxH3EasySequenceGlobal": {
+    "display_name": "H3 Sequence Global"
+  },
+  "MiniMaxH3EasySequenceSegment": {
+    "display_name": "H3 Sequence Segment"
   }
 }

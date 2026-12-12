@@ -39,9 +39,20 @@ def _clear_tracking(scope: str, chain_key: str) -> None:
 def test_global_node_appends_storage_controls() -> None:
     required = MiniMaxH3EasySequenceGlobal.INPUT_TYPES()["required"]
     names = list(required)
-    assert names[-2:] == ["segment_output_directory", "segment_cleanup_policy"]
+    # 存储相关控件必须排在尾部（保证老工作流位置不变）；cfg 等新控件允许追加在它们之后。
+    tail = names[-6:]
+    assert [name for name in tail if name in {
+        "segment_output_directory",
+        "segment_cleanup_policy",
+        "soundtrack_override",
+    }] == [
+        "segment_output_directory",
+        "segment_cleanup_policy",
+        "soundtrack_override",
+    ]
     assert required["segment_output_directory"][1]["default"] == ""
     assert required["segment_cleanup_policy"][1]["default"] == h3_nodes.SEQUENCE_SEGMENT_CLEANUP_PROMPT
+    assert required["soundtrack_override"][1]["default"] is False
     assert set(h3_nodes.SEQUENCE_SEGMENT_CLEANUP_CHOICES) == {
         "合成后提示删除",
         "合成后自动删除",

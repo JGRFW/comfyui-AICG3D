@@ -1,6 +1,8 @@
 # Copyright (C) 2026 AICG3D
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from __future__ import annotations
+
 import os
 import sys
 import traceback

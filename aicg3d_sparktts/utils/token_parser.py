@@ -1,3 +1,4 @@
+from __future__ import annotations
 TASK_TOKEN_MAP = {
     "vc": "<|task_vc|>",
     "tts": "<|task_tts|>",

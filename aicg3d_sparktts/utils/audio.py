@@ -17,6 +17,7 @@ Description:
     This script contains a collection of functions designed to handle various
     audio processing.
 """
+from __future__ import annotations
 
 import random
 import soxr

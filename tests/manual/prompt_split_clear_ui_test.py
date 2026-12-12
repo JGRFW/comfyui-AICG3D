@@ -90,7 +90,13 @@ def test_global_output_is_appended_and_toggle_is_first_widget() -> None:
         global_text="统一古风画风，角色参考 @图片1。",
         global_prompt_visible=False,
     )
-    assert output == ("统一古风画风，角色参考 @图片1。\n\n女孩抬头看向门口。",)
+    # 第一路仍是「段1提示词」，第二路是整篇分段结果（供 prompt_segments 走线）。
+    assert output[0] == "统一古风画风，角色参考 @图片1。\n\n女孩抬头看向门口。"
+    segments = output[1]
+    assert len(segments) == 1
+    assert segments.text_for(1) == output[0]
+    assert segments.seconds_for(1) == 3.0
+    assert segments.text_for(2) is None
 
 
 def test_repository_13_workflows_include_top_toggle_without_shifting_values() -> None:

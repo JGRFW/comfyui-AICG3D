@@ -18,6 +18,7 @@ into segment-level speaker embeddings
 High-order statistics are surprisingly effective, TSDP acts similarly as TSTP,
 even though we remove the mean statistic, on Voxceleb.
 """
+from __future__ import annotations
 
 import torch
 import torch.nn as nn

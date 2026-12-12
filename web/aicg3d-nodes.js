@@ -11,6 +11,7 @@
    - AICG3D_SkillLoader / AICG3D_PromptPreset：把原生下拉换成可检索的卡片面板
    ========================================================================== */
 import { app } from "../../scripts/app.js";
+import { refreshNodeLayout } from "./aicg3d-layout.js";
 import {
     ensureTheme, el, toast, widgetOf, setWidgetValue,
     library, openSkillPalette, selectionText,
@@ -209,9 +210,42 @@ function hideWidget(widget) {
 }
 
 function refreshLayout(node) {
-    node._widgetSlotsDirty = true;
-    node.setDirtyCanvas?.(true, true);
-    app.graph?.setDirtyCanvas?.(true, true);
+    refreshNodeLayout(node);
+}
+
+/* 量面板真实内容高度（屏幕像素，含内边距/边框/行间距/子项外边距）。
+
+   不能用 panel.scrollHeight：Nodes 2.0 会把 DOM 控件元素加 `h-full`、父容器 `flex:1`，
+   面板高度恒等于节点分给它的高度，读到的是「盒子高度」。把它当内容去设 minHeight，
+   节点就会被自己一路撑高（拖动每触发一次就长一截）。按子项累加与盒子高度无关，
+   也不依赖前端版本（新旧前端都是纯 DOM 行为）。 */
+function measurePanelContent(panel) {
+    if (!panel || !panel.isConnected) return 0;
+    const box = panel.getBoundingClientRect();
+    if (!box.width || !box.height) return 0;
+    const cssHeight = panel.offsetHeight || 0;
+    const ratio = cssHeight > 0 ? box.height / cssHeight : 1;
+    const scaled = (value) => value * (Number.isFinite(ratio) && ratio > 0 ? ratio : 1);
+    const style = getComputedStyle(panel);
+    const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
+    let total = scaled(px("padding-top") + px("padding-bottom")
+        + px("border-top-width") + px("border-bottom-width"));
+    const rows = [];
+    for (const child of panel.children) {
+        if (!child.getClientRects().length) continue;
+        const childStyle = getComputedStyle(child);
+        if (childStyle.display === "none" || childStyle.visibility === "hidden") continue;
+        if (childStyle.position === "absolute" || childStyle.position === "fixed") continue;
+        rows.push({ height: child.getBoundingClientRect().height, childStyle });
+    }
+    if (!rows.length) return 0;
+    for (const row of rows) {
+        total += row.height;
+        total += scaled((parseFloat(row.childStyle.marginTop) || 0)
+            + (parseFloat(row.childStyle.marginBottom) || 0));
+    }
+    total += scaled((parseFloat(style.rowGap) || parseFloat(style.gap) || 0) * (rows.length - 1));
+    return Math.ceil(total);
 }
 
 function buildSkillPanel(node) {
@@ -378,7 +412,17 @@ function installPaletteNode(nodeType, nodeData) {
         const domWidget = node.addDOMWidget(config.dom, config.dom, built.panel, {
             serialize: false,
             getMinHeight: () => Math.max(1, Number(node.__a3PaletteHeight) || 132),
-            afterResize: () => resize(node),
+            // 拖动缩放时前端会连着回调这里；合并到一帧一次，且只刷新 minHeight，不改节点尺寸。
+            afterResize: () => {
+                if (node.__a3PaletteFitQueued) return;
+                node.__a3PaletteFitQueued = true;
+                const run = () => {
+                    node.__a3PaletteFitQueued = false;
+                    try { resize(node); } catch (error) { console.error("[AICG3D]", error); }
+                };
+                if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+                else setTimeout(run, 16);
+            },
         });
         if (!domWidget) return;
         domWidget.serialize = false;
@@ -390,10 +434,11 @@ function installPaletteNode(nodeType, nodeData) {
 
     const resize = (node) => {
         const widget = node.__a3PaletteWidget;
-        const panel = node.__a3PaletteWidget?.element;
+        const panel = widget?.element;
         if (!widget || !panel) return;
-        panel.style.height = "auto";
-        node.__a3PaletteHeight = Math.max(1, Math.ceil(panel.scrollHeight || 0)) + 8;
+        const content = measurePanelContent(panel);
+        if (!content) return;
+        node.__a3PaletteHeight = content + 8;
         widget.options ||= {};
         widget.options.getMinHeight = () => node.__a3PaletteHeight;
         refreshLayout(node);

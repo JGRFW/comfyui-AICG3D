@@ -10,6 +10,7 @@
    原生 combo 被隐藏，改由本面板统一驱动。
    ========================================================================== */
 import { app } from "../../scripts/app.js";
+import { refreshNodeLayout } from "./aicg3d-layout.js";
 import {
     ensureTheme, el, toast, createSelect, widgetOf, setWidgetValue,
     library, formatSize, selectionText,
@@ -220,9 +221,7 @@ function restoreNativeWidgets(node) {
 }
 
 function refreshLayout(node) {
-    node._widgetSlotsDirty = true;
-    node.setDirtyCanvas?.(true, true);
-    app.graph?.setDirtyCanvas?.(true, true);
+    refreshNodeLayout(node);
 }
 
 function comboOptions(widget, { noneLabel = "不使用" } = {}) {
@@ -658,20 +657,131 @@ function buildPanel(node) {
     };
 }
 
-function resize(node) {
-    const widget = node.__a3LoaderWidget;
-    const panel = node.__a3LoaderPanel;
-    if (!widget || !panel) return;
-    panel.style.height = "auto";
-    const contentHeight = Math.max(1, Math.ceil(panel.scrollHeight || 0));
-    node.__a3LoaderMinHeight = contentHeight + 8;
-    widget.computeLayoutSize = () => ({ minHeight: node.__a3LoaderMinHeight, maxHeight: undefined, minWidth: 0 });
-    widget.options ||= {};
-    widget.options.getMinHeight = () => node.__a3LoaderMinHeight;
-    const width = Math.max(Number(node.size?.[0]) || 300, 330);
-    const height = Math.max(Number(node.size?.[1]) || 0, contentHeight + 60);
-    if (height > (Number(node.size?.[1]) || 0) + 1) node.setSize?.([width, height]);
+/* 量「面板内容真实高度」（屏幕像素，含内边距、边框、行间距、子项外边距）。
+
+   为什么不能读 panel.scrollHeight / clientHeight / offsetHeight：
+   新版前端（Nodes 2.0 / Vue 节点）会把 DOM 控件元素加 `h-full`，父容器又是 `flex:1`，
+   面板高度永远等于节点分给它的高度 —— 读到的是「盒子高度」，不是「内容高度」。
+   把盒子高度当缺口去补节点，就会出现「缩一次长一截、越拖越长」。
+
+   为什么按子项累加而不是把面板临时压成 height:auto：
+   flex 子项的内联 height 会被 flex-basis 覆盖，压不动（实测压 0 仍读到盒子高度）。
+   子项本身是自然高度（flex 0 1 auto），逐个量再加间距/内边距/边框，结果与盒子被拉多高无关。
+   这是纯 DOM 行为，不依赖前端版本、不依赖是否开启 Nodes 2.0。 */
+function measurePanelContentHeight(panel) {
+    if (!panel || !panel.isConnected) return 0;
+    const box = panel.getBoundingClientRect();
+    if (!box.width || !box.height) return 0;
+    const cssHeight = panel.offsetHeight || 0;
+    /* 画布缩放（含浏览器缩放）后 rect 是屏幕尺寸，offsetHeight 是未缩放的 CSS 尺寸。 */
+    const ratio = cssHeight > 0 ? box.height / cssHeight : 1;
+    const scaleOf = (value) => value * (Number.isFinite(ratio) && ratio > 0 ? ratio : 1);
+    const style = getComputedStyle(panel);
+    const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
+    let total = scaleOf(px("padding-top") + px("padding-bottom")
+        + px("border-top-width") + px("border-bottom-width"));
+
+    const rows = [];
+    for (const child of panel.children) {
+        if (!child.getClientRects().length) continue;
+        const childStyle = getComputedStyle(child);
+        if (childStyle.display === "none" || childStyle.visibility === "hidden") continue;
+        // 脱离文档流的子项不占高度，算进来只会把节点撑高。
+        if (childStyle.position === "absolute" || childStyle.position === "fixed") continue;
+        rows.push({ height: child.getBoundingClientRect().height, childStyle });
+    }
+    if (!rows.length) return 0;
+    for (const row of rows) {
+        total += row.height;
+        total += scaleOf((parseFloat(row.childStyle.marginTop) || 0)
+            + (parseFloat(row.childStyle.marginBottom) || 0));
+    }
+    const gap = (parseFloat(style.rowGap) || parseFloat(style.gap) || 0) * (rows.length - 1);
+    return Math.ceil(total + scaleOf(gap));
+}
+
+/* 控件行允许缩到的最小高度：固定值，不跟内容联动，
+   这样拖动边缘缩放时高度只跟手，不会再被内容反推回去。 */
+const LOADER_WIDGET_MIN_HEIGHT = 180;
+/* 自动适配最多补三次（每次只补不足的部分），避免任何形式的来回拉扯。 */
+const LOADER_FIT_MAX_PASSES = 3;
+
+/* 画布缩放：节点 size 是画布坐标，DOM 量出来的是屏幕像素，换算必须除以缩放比。 */
+function loaderCanvasScale() {
+    const scale = Number(app?.canvas?.ds?.scale);
+    return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+
+/* 把节点补高到能完整放下面板内容；只在挂载、增删 LoRA 行时调用。
+   拖动缩放时一律不补高 —— 用户缩到多小就是多小，超出部分面板内裁切/滚动。
+   为兼容老前端（老版本 litegraph 会在拖动时反复重排控件），这里再加两道闸：
+   画布正在拖动节点、或刚刚被拖动过（冷却期内）时直接跳过补高。 */
+const LOADER_RESIZE_COOLDOWN_MS = 320;
+
+function loaderIsInteracting() {
+    const canvas = app?.canvas;
+    if (!canvas) return false;
+    if (canvas.resizing_node || canvas.node_dragging || canvas.dragging_canvas) return true;
+    const since = Number(canvas.__a3LoaderLastResizeAt || 0);
+    return since > 0 && Date.now() - since < LOADER_RESIZE_COOLDOWN_MS;
+}
+
+function resize(node, attempt = 0) {
+    const panel = node?.__a3LoaderPanel;
+    if (!panel || !panel.isConnected) return 0;
+    const contentHeight = measurePanelContentHeight(panel);
+    if (contentHeight <= 1) return 0;
+    node.__a3LoaderContentHeight = contentHeight;
+    if (node.__a3LoaderSizing || loaderIsInteracting()) return contentHeight;
+    const visible = panel.getBoundingClientRect().height;
+    const deficit = contentHeight - visible;
+    const sizeWidth = Number(node.size?.[0]);
+    const sizeHeight = Number(node.size?.[1]);
+    if (!Number.isFinite(sizeWidth) || !Number.isFinite(sizeHeight)) return contentHeight;
+    if (deficit <= 2) {
+        refreshLayout(node);
+        return contentHeight;
+    }
+    if (attempt >= LOADER_FIT_MAX_PASSES) return contentHeight;
+    /* 屏幕像素缺口 ÷ 缩放比 = 画布单位，只补不足的部分；单次最多补 600 画布单位。 */
+    const cssHeight = panel.offsetHeight || 0;
+    const ratio = cssHeight > 0 ? visible / cssHeight : loaderCanvasScale();
+    const grow = Math.min(
+        600,
+        Math.ceil(deficit / (Number.isFinite(ratio) && ratio > 0 ? ratio : 1)) + 2,
+    );
+    /* 宽度保持用户当前宽度，不强行拉宽（面板本身能换行适配窄宽度）。 */
+    const height = Math.ceil(sizeHeight + grow);
+    node.__a3LoaderSizing = true;
+    try {
+        node.setSize?.([sizeWidth, height]);
+    } finally {
+        node.__a3LoaderSizing = false;
+    }
     refreshLayout(node);
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+            try { resize(node, attempt + 1); } catch (error) { console.error("[AICG3D]", error); }
+        });
+    }
+    return contentHeight;
+}
+
+/* 面板刚挂载时可能还没进文档（量不到内容），这里带退避重试，量到就收工。 */
+function scheduleLoaderFit(node, attempt = 0) {
+    const run = () => {
+        let contentHeight = 0;
+        try {
+            contentHeight = resize(node);
+        } catch (error) {
+            console.error("[AICG3D]", error);
+        }
+        if (!contentHeight && attempt < 8) {
+            setTimeout(() => scheduleLoaderFit(node, attempt + 1), 120 + attempt * 160);
+        }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 16);
 }
 
 /** 上游 UI 会整表重排 node.widgets，可能把本面板摘掉，这里补回来。 */
@@ -749,8 +859,9 @@ function installLoaderNode(nodeType, nodeData) {
         try {
             domWidget = node.addDOMWidget("aicg3d_loader", "aicg3d_loader", built.panel, {
                 serialize: false,
-                getMinHeight: () => Math.max(1, Number(node.__a3LoaderMinHeight) || 320),
-                afterResize: () => resize(node),
+                // 固定最小高度：不在 afterResize 里按内容反推节点尺寸，
+                // 否则 node.onResize → setSize → node.onResize 会自激，拖动时越拖越长。
+                getMinHeight: () => LOADER_WIDGET_MIN_HEIGHT,
             });
         } catch (error) {
             console.error("[AICG3D] 加载器面板挂载失败，保留原生控件", error);
@@ -763,6 +874,10 @@ function installLoaderNode(nodeType, nodeData) {
         domWidget.serialize = false;
         node.__a3LoaderWidget = domWidget;
         node.__a3LoaderPanel = built.panel;
+        // 固定最小高度，控件行不随内容变化而改动节点尺寸。
+        domWidget.computeLayoutSize = () => ({
+            minHeight: LOADER_WIDGET_MIN_HEIGHT, maxHeight: undefined, minWidth: 0,
+        });
 
         // 原生 combo 一律隐藏，节点只显示 AICG3D 面板。
         for (const widget of hidden) hideWidget(widget);
@@ -770,7 +885,27 @@ function installLoaderNode(nodeType, nodeData) {
         domWidget.hidden = false;
         domWidget.type = "aicg3d_loader";
         refreshLayout(node);
-        setTimeout(() => resize(node), 0);
+        scheduleLoaderFit(node);
+
+        /* 记下「节点刚被拖动缩放」的时刻：补高逻辑据此避让。
+           新前端有 canvas.resizing_node 可用，老前端不一定有，这个时间戳是通用兜底。 */
+        if (!node.__a3LoaderResizeHooked) {
+            node.__a3LoaderResizeHooked = true;
+            const originalResize = node.onResize;
+            node.onResize = function (...args) {
+                if (!this.__a3LoaderSizing) {
+                    try {
+                        if (app?.canvas) app.canvas.__a3LoaderLastResizeAt = Date.now();
+                    } catch (error) { /* 没有画布时忽略 */ }
+                }
+                return originalResize?.apply(this, args);
+            };
+        }
+
+        /* 字体是异步加载的，面板会因此变高；字体就绪后再补一次（只一次，不成环）。 */
+        try {
+            document.fonts?.ready?.then(() => scheduleLoaderFit(node)).catch(() => {});
+        } catch (error) { /* 老浏览器没有 document.fonts */ }
 
         built.syncAll();
 
@@ -787,7 +922,7 @@ function installLoaderNode(nodeType, nodeData) {
 
         // 上游 UI 重排 node.widgets 后补几次保险，面板被摘掉就装回去。
         for (const delay of [0, 300, 1200]) {
-            setTimeout(() => { keepLoaderWidget(node); resize(node); }, delay);
+            setTimeout(() => { keepLoaderWidget(node); scheduleLoaderFit(node); }, delay);
         }
     };
 
@@ -821,7 +956,7 @@ function installLoaderNode(nodeType, nodeData) {
                     sanitizeForeignValues(node);
                     repairLoraFromArchive(node, saved);
                     node.__a3LoaderSync?.();
-                    resize(node);
+                    scheduleLoaderFit(node);
                 } catch (error) {
                     console.error("[AICG3D]", error);
                 }
@@ -834,6 +969,8 @@ app.registerExtension({
     name: "AICG3D.Loader",
     setup() {
         ensureTheme();
+        // 便于确认浏览器实际跑的是哪一版前端逻辑（改 js 后需 Ctrl+F5 才会更新）。
+        console.info("[AICG3D] 加载器面板 v1.1.37：按子项实测内容高度，拖动缩放不再让节点变长");
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         installLoaderNode(nodeType, nodeData);

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  static-checks:
+    name: 静态检查（不依赖 ComfyUI 运行时）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python 语法（全量编译）
+        run: python -m compileall -q . -x "(tests|third_party|__pycache__)"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 前端 JS 语法
+        run: |
+          status=0
+          for f in web/*.js; do
+            node --check "$f" || status=1
+          done
+          exit $status
+
+      - name: 仓库契约测试（locales / pyproject / 节点命名空间）
+        run: python tests/test_static_contracts.py

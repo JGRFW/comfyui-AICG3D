@@ -18,6 +18,7 @@ Description:
     file reading and writing operations. It provides utilities to read from files,
     write data to files, and perform file manipulation tasks.
 """
+from __future__ import annotations
 
 
 import os

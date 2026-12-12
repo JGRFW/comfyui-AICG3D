@@ -100,6 +100,13 @@
     white-space: nowrap;
 }
 
+/* 语义桥开启态：让「开启」一眼可辨（关闭态沿用默认灰蓝）。 */
+.a3-badge--on {
+    border-color: rgba(92, 214, 160, .55);
+    background: rgba(36, 96, 72, .55);
+    color: #b9f4d8;
+}
+
 /* ---------- 分组 ---------- */
 .a3-section {
     display: flex;

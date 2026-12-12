@@ -23,6 +23,17 @@
 
 官方仓库地址：https://github.com/JGRFW/comfyui-AICG3D
 
+## 🆕 v1.1.38 更新摘要
+
+完整说明见 [RELEASE_NOTES_v1.1.38.md](release_notes/RELEASE_NOTES_v1.1.38.md)。
+
+- **加载器新增「语义桥 · 动作逻辑」**：可选语义桥适配器（`BUNNY_H3_ActionLogic_Bridge_V2` 这类），强化动作归属、状态继承、空间关系与长因果链。
+- **不是 LoRA**：作用在文本编码后的条件张量 `[B,T,5120]` 上（`C = H + α·(S' − H)`），不碰 keyframe / 参考元数据，也不进 `loras` 槽位。
+- **默认关闭，旧工作流无感**：新控件追加在最后，缺省「不使用」；alpha 默认 0.10（作者建议 0.10 起步、A/B 用 0.15）。
+- **范围可控**：默认只改首尾帧 / 纯文本条件；Ref2VA 不在适配器训练分布内，需要在面板显式选「含参考生视频（实验）」才生效。
+- **安全**：权重目录 `models/semantic_bridge` 自动注册；文件缺失在加载阶段直接报错；同一条条件重复应用会被 metadata 拦截。
+- **开销**：分块 FP32 计算，实测 480 token ≈ 2 ms（GPU），权重 21MB 常驻。
+
 ## 🆕 v1.1.37 更新摘要
 
 完整说明见 [RELEASE_NOTES_v1.1.37.md](release_notes/RELEASE_NOTES_v1.1.37.md)。

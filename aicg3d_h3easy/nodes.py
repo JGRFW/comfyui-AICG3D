@@ -109,6 +109,7 @@ from aicg3d import prompt_guides as prompt_guide_lib
 from aicg3d.network_policy import sanitize_optimizer_url, validate_optimizer_endpoint
 from aicg3d_h3easy import accel as accel_lib
 from aicg3d_h3easy import relay_vsr
+from aicg3d_h3easy import semantic_bridge as bridge_lib
 
 
 
@@ -3369,6 +3370,8 @@ class MiniMaxH3Bundle:
     non_h3_policy: str = NON_H3_POLICY_FALLBACK
     # AICG3D：加速设置（注意力后端 + 运动缓存）。加载器内置或独立“加速设置”节点写入。
     accel: Any = None
+    # AICG3D：语义桥（Semantic Bridge）配置，加载器写入，文本编码时应用。
+    bridge: Any = None
 
     def __post_init__(self) -> None:
         self._model = None
@@ -4567,6 +4570,8 @@ class MiniMaxH3EasyLoader:
         # 的位置完全不变；运动缓存（MotionCache）的开关与细项已从加载器移除，
         # 需要调这些参数就用独立的「MiniMax H3 Aicg 加速设置」节点。
         required.update(accel_lib.accel_widget_input_types(motion_cache=False))
+        # 语义桥控件统一追加在最后：旧工作流的 widget 位置不变，缺省值 = 不使用。
+        required.update(bridge_lib.widget_input_types())
         return {"required": required}
 
     @classmethod
@@ -4575,6 +4580,7 @@ class MiniMaxH3EasyLoader:
         for index in range(1, LORA_SLOT_COUNT + 1):
             keys.extend((f"lora_{index}", f"lora_{index}_strength"))
         keys.append(accel_lib.ACCEL_WIDGET_NAMES[0])
+        keys.extend(bridge_lib.BRIDGE_WIDGET_NAMES)
         return "|".join(str(kwargs.get(key, "")) for key in keys)
 
     def load(self, fl2va_model, ref2va_model, text_encoder, video_vae, audio_vae, **kwargs):
@@ -4590,6 +4596,10 @@ class MiniMaxH3EasyLoader:
         )
         accel_config = accel_lib.accel_config_from_mapping(kwargs)
         accel_lib.log_accel_config(accel_config, "加载器")
+        bridge_config = bridge_lib.parse_config(kwargs)
+        bridge_lib.validate(bridge_config)
+        if bridge_config is not None:
+            print(f"[MiniMax H3 Aicg] 语义桥：{bridge_config.describe()} · 范围={bridge_config.scope}")
         bundle = MiniMaxH3Bundle(
             fl2va_model_name=fl2va_model,
             ref2va_model_name=ref2va_model,
@@ -4602,6 +4612,7 @@ class MiniMaxH3EasyLoader:
             loras=loras,
             non_h3_policy=str(kwargs.get("non_h3_policy") or NON_H3_POLICY_FALLBACK),
             accel=accel_config,
+            bridge=bridge_config,
         )
         print(
             "[MiniMax H3 Aicg] 模型槽位："
@@ -6866,6 +6877,13 @@ def _empty_image_conditioning(bundle, prompt, width, height, length, first_frame
             "minimax_keyframes": keyframes,
             "minimax_frame_count": frame_count,
         })
+    # 语义桥：只改写文本条件张量，keyframe / 元数据保持不动。
+    conditioning = bridge_lib.apply_bridge(
+        conditioning,
+        getattr(bundle, "bridge", None),
+        reference_path=False,
+        label="FL2VA 文本条件",
+    )
     return conditioning, latent, tuple(keyframe_sources)
 
 
@@ -7023,7 +7041,15 @@ def _reference_encode(bundle, prompt, prepared):
     )
     tokens = bundle.clip.tokenize(resolved_prompt, minimax_ref_items=prepared["ref_items"])
     conditioning = bundle.clip.encode_from_tokens_scheduled(tokens)
-    return node_helpers.conditioning_set_values(conditioning, {"minimax_refs": prepared["ref_blocks"]})
+    conditioning = node_helpers.conditioning_set_values(conditioning, {"minimax_refs": prepared["ref_blocks"]})
+    # 语义桥：参考条件默认不介入（适配器未在此分布上蒸馏），要在面板显式开启。
+    conditioning = bridge_lib.apply_bridge(
+        conditioning,
+        getattr(bundle, "bridge", None),
+        reference_path=True,
+        label="REF2VA 参考条件",
+    )
+    return conditioning
 
 
 def _reference_conditioning(

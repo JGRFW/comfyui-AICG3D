@@ -28,10 +28,14 @@ function h3ClassName(name) {
 }
 // 与 aicg3d_h3easy/nodes.py 的 LORA_SLOT_COUNT 保持一致，改后端必须同步改这里。
 const SLOT_COUNT = 9;
-const NONE_VALUES = new Set(["", "none", "无"]);
+const NONE_VALUES = new Set(["", "none", "无", "不使用"]);
 
 // 原生模型控件仍隐藏，由 AICG3D 自定义面板显示；保留在列表中可维持旧工作流的 widget 顺序。
 const MODEL_WIDGETS = ["fl2va_model", "ref2va_model", "text_encoder", "video_vae", "audio_vae"];
+
+/* 语义桥控件：追加在加速控件之后，旧工作流没有这几个值时按默认「不使用」处理。 */
+const BRIDGE_WIDGETS = ["语义桥适配器", "语义桥强度", "语义桥幅度", "语义桥范围"];
+const BRIDGE_OFF = "不使用";
 
 // 面板建不起来时必须让节点退回原生控件，所以模型 / VAE 控件都算硬要求。
 const REQUIRED_WIDGETS = ["fl2va_model", "ref2va_model", "text_encoder", "video_vae", "audio_vae"];
@@ -166,6 +170,8 @@ function sanitizeForeignValues(node) {
     const manual = [];
     const targets = MODEL_WIDGETS.map((name) => [name, FOREIGN_FIX_PATTERNS[name] || []]);
     for (let index = 1; index <= SLOT_COUNT; index += 1) targets.push([`lora_${index}`, []]);
+    // 语义桥只认同名文件；换不到就退回「不使用」，绝不自动换用另一颗适配器。
+    targets.push(["语义桥适配器", []]);
 
     for (const [name, patterns] of targets) {
         let plan;
@@ -421,6 +427,148 @@ function buildLoraRow(node, index, loraMeta, onChange = () => {}) {
     return { row, sync: () => { select.setOptions(withLoraMeta(comboOptions(nameWidget), loraMeta)); syncRow(); } };
 }
 
+/* ---------------- 语义桥（动作逻辑） ----------------
+   适配器不是 LoRA：它改写文本编码后的 CONDITIONING（[B,T,5120] 残差），
+   所以放在「模型 / LoRA」之后单独一段，默认关闭，避免无意改变出片。 */
+function buildBridgeSection(node, onChange = () => {}) {
+    const adapterWidget = widgetOf(node, "语义桥适配器");
+    const alphaWidget = widgetOf(node, "语义桥强度");
+    const magnitudeWidget = widgetOf(node, "语义桥幅度");
+    const scopeWidget = widgetOf(node, "语义桥范围");
+    if (!adapterWidget) return null;
+
+    const section = el("div", "a3-section");
+    const head = el("div", "a3-section-head");
+    const title = el("span", "a3-section-title");
+    title.append(el("span", "a3-dot"), document.createTextNode("语义桥 · 动作逻辑"));
+    const badge = el("span", "a3-badge", "关闭");
+    head.append(title, el("span", "a3-spacer"), badge);
+    section.append(head);
+
+    const write = (widget, value) => {
+        if (!widget) return;
+        if (widget.value === value) return;
+        widget.value = value;
+        widget.callback?.(value, app.canvas, node, [0, 0], null);
+    };
+
+    const adapterValues = () => optionValuesOf(adapterWidget)
+        .filter((item) => item && item !== BRIDGE_OFF);
+    const adapterOptions = () => [
+        { value: BRIDGE_OFF, label: "不使用（关闭）", group: "", keywords: BRIDGE_OFF, title: BRIDGE_OFF },
+        ...adapterValues().map((value) => ({ value, label: value, group: "", keywords: value, title: value })),
+    ];
+
+    const adapterRow = el("div", "a3-row a3-row--wide");
+    adapterRow.append(el("span", "a3-label", "适配器"));
+    const adapterField = el("div", "a3-field");
+    const adapterSelect = createSelect({
+        options: adapterOptions(),
+        value: String(adapterWidget.value ?? BRIDGE_OFF),
+        placeholder: "不使用（关闭语义桥）",
+        recentKey: "semantic_bridge",
+        onChange: (value) => {
+            write(adapterWidget, value || BRIDGE_OFF);
+            sync();
+            onChange();
+        },
+    });
+    adapterField.append(adapterSelect.element);
+    adapterRow.append(adapterField);
+    section.append(adapterRow);
+
+    const hint = el("div", "a3-hint");
+    section.append(hint);
+
+    const alphaRow = el("div", "a3-row a3-row--wide");
+    alphaRow.append(el("span", "a3-label", "强度 α"));
+    const alphaField = el("div", "a3-field");
+    const slider = el("input", "a3-slider");
+    slider.type = "range";
+    slider.min = String(alphaWidget?.options?.min ?? 0);
+    slider.max = String(alphaWidget?.options?.max ?? 1);
+    slider.step = String(alphaWidget?.options?.step ?? 0.01);
+    slider.value = String(alphaWidget?.value ?? 0.1);
+    const number = el("input", "a3-number");
+    number.type = "text";
+    number.value = Number(slider.value).toFixed(2);
+    slider.addEventListener("input", () => {
+        number.value = Number(slider.value).toFixed(2);
+        write(alphaWidget, Number(slider.value));
+        sync();
+    });
+    number.addEventListener("change", () => {
+        const raw = Number(number.value);
+        const min = Number(slider.min);
+        const max = Number(slider.max);
+        const next = Number.isFinite(raw) ? Math.max(min, Math.min(max, raw)) : Number(slider.value);
+        slider.value = String(next);
+        number.value = next.toFixed(2);
+        write(alphaWidget, next);
+        sync();
+    });
+    for (const element of [slider, number]) {
+        element.addEventListener("pointerdown", (event) => event.stopPropagation());
+    }
+    alphaField.append(slider, number);
+    alphaRow.append(alphaField);
+    section.append(alphaRow);
+
+    const makeComboRow = (label, widget, placeholder) => {
+        const row = el("div", "a3-row a3-row--wide");
+        row.append(el("span", "a3-label", label));
+        const field = el("div", "a3-field");
+        const select = createSelect({
+            options: comboOptions(widget),
+            value: String(widget?.value ?? ""),
+            placeholder,
+            recentKey: `semantic_bridge_${label}`,
+            onChange: (value) => {
+                write(widget, value);
+                sync();
+                onChange();
+            },
+        });
+        field.append(select.element);
+        row.append(field);
+        section.append(row);
+        return { row, select };
+    };
+
+    const magnitudeUI = makeComboRow("幅度", magnitudeWidget, "逐 token（推荐）");
+    const scopeUI = makeComboRow("范围", scopeWidget, "首尾帧 · 纯文本（推荐）");
+
+    function sync() {
+        const current = String(adapterWidget.value ?? BRIDGE_OFF);
+        if (adapterSelect.setOptions) adapterSelect.setOptions(adapterOptions());
+        adapterSelect.setValue(current);
+        const off = !current || current === BRIDGE_OFF;
+        badge.textContent = off ? "关闭" : "开启";
+        badge.classList.toggle("a3-badge--on", !off);
+        for (const element of [slider, number]) element.disabled = off;
+        for (const element of [magnitudeUI.select.element, scopeUI.select.element]) element.disabled = off;
+        magnitudeUI.select.setValue(String(magnitudeWidget?.value ?? ""));
+        scopeUI.select.setValue(String(scopeWidget?.value ?? ""));
+
+        if (!adapterValues().length) {
+            hint.textContent = "未发现语义桥权重：把 *.safetensors 放到 ComfyUI/models/semantic_bridge/ 后刷新页面。";
+            return;
+        }
+        if (off) {
+            hint.textContent = "未启用。开启后改写 H3 文本条件（非 LoRA），强化动作归属 / 状态继承 / 空间关系。";
+            return;
+        }
+        if (String(scopeWidget?.value ?? "") === "含参考生视频（实验）") {
+            hint.textContent = "已启用（含参考条件）：适配器未在 Ref2VA 上蒸馏，参考音频唱歌/口型可能变差，先小样验证。";
+            return;
+        }
+        hint.textContent = "已启用：只改首尾帧 / 纯文本条件；作者建议 α 0.10 起步、A/B 用 0.15，高了不一定更好。";
+    }
+
+    sync();
+    return { section, sync };
+}
+
 function buildPanel(node) {
     const panel = el("div", "a3-panel");
     panel.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -557,6 +705,13 @@ function buildPanel(node) {
     }
     if (missingLora.length) loraSection.style.display = "none";
 
+    /* ---- 语义桥 ---- */
+    const bridge = buildBridgeSection(node, () => {
+        updateSummary();
+        refreshLayout(node);
+    });
+    if (bridge) panel.append(bridge.section);
+
     /* ---- LoRA 槽位状态 ---- */
     let loraMeta = [];
     let loraCount = 1;
@@ -635,6 +790,7 @@ function buildPanel(node) {
         applyRows();
         updateFoot();
         updateSummary();
+        bridge?.sync();
     }
 
     return {
@@ -803,7 +959,7 @@ function installLoaderNode(nodeType, nodeData) {
     if (nodeType.prototype.__a3LoaderInstalled) return;
     nodeType.prototype.__a3LoaderInstalled = true;
 
-    const hiddenNames = [...MODEL_WIDGETS];
+    const hiddenNames = [...MODEL_WIDGETS, ...BRIDGE_WIDGETS];
     for (let index = 1; index <= SLOT_COUNT; index += 1) {
         hiddenNames.push(`lora_${index}`, `lora_${index}_strength`);
     }
@@ -844,6 +1000,7 @@ function installLoaderNode(nodeType, nodeData) {
         for (let index = 1; index <= SLOT_COUNT; index += 1) {
             hidden.push(widgetOf(node, `lora_${index}`), widgetOf(node, `lora_${index}_strength`));
         }
+        for (const name of BRIDGE_WIDGETS) hidden.push(widgetOf(node, name));
 
         let built;
         try {
@@ -970,7 +1127,7 @@ app.registerExtension({
     setup() {
         ensureTheme();
         // 便于确认浏览器实际跑的是哪一版前端逻辑（改 js 后需 Ctrl+F5 才会更新）。
-        console.info("[AICG3D] 加载器面板 v1.1.37：按子项实测内容高度，拖动缩放不再让节点变长");
+        console.info("[AICG3D] 加载器面板 v1.1.38：新增语义桥（动作逻辑）分区，默认关闭");
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         installLoaderNode(nodeType, nodeData);

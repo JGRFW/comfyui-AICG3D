@@ -23,7 +23,18 @@
 
 官方仓库地址：https://github.com/JGRFW/comfyui-AICG3D
 
-## 🆕 v1.1.31 更新摘要
+## 🆕 v1.1.37 更新摘要
+
+完整说明见 [RELEASE_NOTES_v1.1.37.md](release_notes/RELEASE_NOTES_v1.1.37.md)。
+
+- **明确 Python 下限 3.10**：此前 3.9 环境会在导入期崩溃并被静默吞掉，表现为「装上但 0 节点」。
+- **分模块降级**：任一子模块加载失败只跳过那一段，其余节点照常注册；有失败时画布上出现「AICG3D 加载报告」节点，直接看原因。
+- **面板缩放修复**：加载器 / 技能库 / 提示词预设面板按子项实测高度，拖拽缩放不再越拖越长。
+- **列表接口加速**：LoRA 与素材列表加 30s 缓存（实测 276 个 LoRA：299ms → 0.6ms），排障字段并入 `/aicg3d/api/meta`。
+- **英文节点名全覆盖**：53 个节点 + 5 个分类的英文显示名。
+- **工程化**：新增 CI、`SECURITY.md`、`CHANGELOG.md` 与不依赖 ComfyUI 的仓库契约测试。
+
+## v1.1.31 更新摘要
 
 完整说明见 [RELEASE_NOTES_v1.1.31.md](release_notes/RELEASE_NOTES_v1.1.31.md)。
 

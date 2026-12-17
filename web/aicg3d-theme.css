@@ -124,6 +124,9 @@
     gap: 6px;
 }
 
+.a3-section-head--toggle { cursor: pointer; user-select: none; }
+.a3-bridge-body[hidden] { display: none; }
+
 .a3-section-title {
     display: flex;
     align-items: center;
@@ -618,6 +621,20 @@
 .a3-thumb:has(.a3-wave) { background: #10201d; }
 
 /* ---------- 加载器面板 ---------- */
+/* 面板内容始终按自然高度排布：节点被拖得比内容矮时，多出来的部分在面板内部滚动，
+   而不是把各行挤扁或溢出节点外框（相应逻辑见 aicg3d-loader.js 的 resize）。 */
+.a3-loader-panel {
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--a3-line) transparent;
+}
+
+.a3-loader-panel > * { flex: 0 0 auto; }
+
+.a3-loader-panel::-webkit-scrollbar { width: 6px; }
+.a3-loader-panel::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--a3-line); }
+
 .a3-lora-row {
     display: grid;
     grid-template-columns: 20px minmax(0, 1fr) 54px;
@@ -657,13 +674,7 @@
     min-width: 0;
 }
 
-.a3-lora-name > .a3-select { min-height: 22px; padding: 2px 6px; }
-
-.a3-lora-strength {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-}
+.a3-lora-name > .a3-select { min-height: 22px; padding: 2px 6px; flex: 1 1 auto; min-width: 0; }
 
 .a3-lora-row:not(.is-on) .a3-lora-body { opacity: .45; }
 

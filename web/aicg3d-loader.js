@@ -26,8 +26,12 @@ function h3ClassName(name) {
     const text = String(name ?? "");
     return text.startsWith("AICG3D_H3") ? `MiniMaxH3Easy${text.slice("AICG3D_H3".length)}` : text;
 }
-// 与 aicg3d_h3easy/nodes.py 的 LORA_SLOT_COUNT 保持一致，改后端必须同步改这里。
-const SLOT_COUNT = 9;
+/* LoRA 槽位数量与「存档值在 widgets_values 里的下标」不再写死：
+   启动时按后端 INPUT_TYPES 里 lora_1..lora_N 的实际定义顺序推算（见 deriveLoaderLayout）。
+   下面两个常量只在推算失败时兜底，与 aicg3d_h3easy/nodes.py 的 LORA_SLOT_COUNT、
+   LORA_SLOT_COUNT_LEGACY 是同一组历史值。 */
+const FALLBACK_SLOT_COUNT = 9;
+const FALLBACK_LEGACY_SLOT_COUNT = 4;
 const NONE_VALUES = new Set(["", "none", "无", "不使用"]);
 
 // 原生模型控件仍隐藏，由 AICG3D 自定义面板显示；保留在列表中可维持旧工作流的 widget 顺序。
@@ -74,22 +78,68 @@ function clearLoraState(node, index) {
     if (store) delete store[String(index)];
 }
 
-// 与 aicg3d_h3easy/nodes.py 的 LORA_SLOT_COUNT_LEGACY 保持一致。
-const LEGACY_SLOT_COUNT = 4;
+/** 兜底布局：后端没给 nodeData（或结构对不上）时沿用历史写死的换算。 */
+const FALLBACK_LOADER_LAYOUT = {
+    slotCount: FALLBACK_SLOT_COUNT,
+    savedIndex(index) {
+        const base = MODEL_WIDGETS.length;
+        if (index <= FALLBACK_LEGACY_SLOT_COUNT) return base + (index - 1) * 2;
+        return base + FALLBACK_LEGACY_SLOT_COUNT * 2 + 1 + (index - FALLBACK_LEGACY_SLOT_COUNT - 1) * 2;
+    },
+};
+
+/* 按后端 INPUT_TYPES 的真实顺序推算 LoRA 槽位布局：每个槽位占「权重名 + 权重值」两格。
+   后端以后加减槽位或调整前后顺序，前端不用跟着改常量；结构对不上就退回兜底布局。
+   说明：前 5 项固定是模型 / 编码器 / VAE（见 MODEL_WIDGETS），widgets_values 也只存
+   这些可序列化的原生控件，所以这里的下标就是存档里的下标。 */
+function deriveLoaderLayout(nodeData) {
+    const input = nodeData?.input;
+    const order = [
+        ...Object.keys(input?.required || {}),
+        ...Object.keys(input?.optional || {}),
+    ];
+    if (order.length < MODEL_WIDGETS.length + 2) return null;
+    if (!MODEL_WIDGETS.every((name, position) => order[position] === name)) return null;
+    const saved = new Map();
+    for (let position = 0; position < order.length; position += 1) {
+        const matched = /^lora_(\d+)$/.exec(order[position]);
+        if (!matched) continue;
+        const index = Number(matched[1]);
+        if (!Number.isInteger(index) || index < 1) return null;
+        if (order[position + 1] !== `lora_${index}_strength`) return null;
+        saved.set(index, position);
+    }
+    const slotCount = saved.size ? Math.max(...saved.keys()) : 0;
+    if (!slotCount || saved.size !== slotCount) return null;
+    for (let index = 1; index <= slotCount; index += 1) {
+        if (!saved.has(index)) return null;
+    }
+    return {
+        slotCount,
+        savedIndex: (index) => {
+            const position = saved.get(index);
+            return position === undefined ? -1 : position;
+        },
+    };
+}
+
+function layoutOf(node) {
+    return node?.__a3LoaderLayout || FALLBACK_LOADER_LAYOUT;
+}
 
 /** LoRA 槽位在 widgets_values 里的下标（顺序由 aicg3d_h3easy/nodes.py 的 INPUT_TYPES 决定）。 */
-function savedLoraIndex(index) {
-    const base = MODEL_WIDGETS.length;
-    if (index <= LEGACY_SLOT_COUNT) return base + (index - 1) * 2;
-    return base + LEGACY_SLOT_COUNT * 2 + 1 + (index - LEGACY_SLOT_COUNT - 1) * 2;
+function savedLoraIndex(node, index) {
+    return layoutOf(node).savedIndex(index);
 }
 
 /** 载入工作流后槽位若被前端还原成空值，就按存档把 LoRA 补回去。
     只补后端仍然提供的权重，避免把一个不存在的文件写进节点。 */
 function repairLoraFromArchive(node, values) {
     if (!Array.isArray(values)) return;
-    for (let index = 1; index <= SLOT_COUNT; index += 1) {
-        const slot = savedLoraIndex(index);
+    const { slotCount } = layoutOf(node);
+    for (let index = 1; index <= slotCount; index += 1) {
+        const slot = savedLoraIndex(node, index);
+        if (slot < 0) continue;
         const saved = values[slot];
         if (saved === undefined || saved === null || isNone(saved)) continue;
         const widget = widgetOf(node, `lora_${index}`);
@@ -116,12 +166,15 @@ function repairLoraFromArchive(node, values) {
      3) 实在没有 → 模型槽退回 none；CLIP / VAE 没有"无"这一项，保持不动并提示手选。
    LoRA 槽位同理（口径与 repairLoraFromArchive 一致：只认本机有的）。 */
 
+/* 更靠前的规则更优先（按顺序 find，命中即用）。
+   注意文件名里普遍带下划线，`\bh3\b` 在 `minimax_h3_...` 上永远匹配不到（_ 算单词字符），
+   所以这里统一用 `[_-]` 这样的分隔符写法。 */
 const FOREIGN_FIX_PATTERNS = {
-    fl2va_model: [/fl2va/i, /fl2v/i, /minimax/i, /h3/i],
+    fl2va_model: [/minimax[_-]?h3/i, /fl2va/i, /fl2v/i, /h3/i, /minimax/i],
     ref2va_model: [/ref2va/i, /ref2v/i, /refdelta/i, /hybrid/i, /fused/i, /reference/i],
-    text_encoder: [/minimax/i, /\bh3\b/i, /qwen3vl/i, /qwen/i],
-    video_vae: [/video/i],
-    audio_vae: [/audio/i],
+    text_encoder: [/minimax[_-]?h3/i, /(^|[_\-.])h3([_\-.]|$)/i, /qwen3vl/i, /qwen/i, /clip/i],
+    video_vae: [/h3[_-]?video/i, /minimax[_-]?h3/i, /video/i],
+    audio_vae: [/h3[_-]?audio/i, /minimax[_-]?h3/i, /audio/i],
 };
 
 function optionValuesOf(widget) {
@@ -169,7 +222,8 @@ function sanitizeForeignValues(node) {
     const fixed = [];
     const manual = [];
     const targets = MODEL_WIDGETS.map((name) => [name, FOREIGN_FIX_PATTERNS[name] || []]);
-    for (let index = 1; index <= SLOT_COUNT; index += 1) targets.push([`lora_${index}`, []]);
+    const { slotCount } = layoutOf(node);
+    for (let index = 1; index <= slotCount; index += 1) targets.push([`lora_${index}`, []]);
     // 语义桥只认同名文件；换不到就退回「不使用」，绝不自动换用另一颗适配器。
     targets.push(["语义桥适配器", []]);
 
@@ -191,6 +245,11 @@ function sanitizeForeignValues(node) {
     }
 
     if (fixed.length || manual.length) {
+        /* 载入工作流后会在 0 / 200 / 800ms 各体检一次：同一条提示只弹一次，
+           否则没法自动修正的项（例如外机 CLIP / VAE）会把提示条连弹三遍。 */
+        const signature = JSON.stringify([fixed, manual]);
+        if (node.__a3ForeignToastSignature === signature) return { fixed, manual };
+        node.__a3ForeignToastSignature = signature;
         const parts = [];
         if (fixed.length) parts.push(`已自动修正 ${fixed.length} 项（${briefNames(fixed)}）`);
         if (manual.length) parts.push(`请手动选择 ${manual.length} 项：${manual.join("、")}`);
@@ -271,7 +330,6 @@ function buildLoraRow(node, index, loraMeta, onChange = () => {}) {
     const badge = el("span", "a3-lora-index", String(index));
     const body = el("div", "a3-lora-body");
     const nameLine = el("div", "a3-lora-name");
-    const strengthLine = el("div", "a3-lora-strength");
     const state = loraStateOf(node, index);
 
     let selectedValue = !isNone(state.selected) ? String(state.selected) : String(nameWidget?.value ?? "none");
@@ -334,20 +392,24 @@ function buildLoraRow(node, index, loraMeta, onChange = () => {}) {
         },
     });
 
-    const slider = el("input", "a3-slider");
-    slider.type = "range";
-    slider.min = String(strengthWidget?.options?.min ?? -30);
-    slider.max = String(strengthWidget?.options?.max ?? 30);
-    slider.step = String(strengthWidget?.options?.step ?? 0.05);
-    slider.value = String(strengthWidget?.value ?? 1);
+    const strengthMin = Number(strengthWidget?.options?.min ?? -30);
+    const strengthMax = Number(strengthWidget?.options?.max ?? 30);
 
     const number = el("input", "a3-number");
     number.type = "text";
-    number.value = Number(slider.value).toFixed(2);
+    number.step = String(strengthWidget?.options?.step ?? 0.05);
+    number.title = "LoRA 权重";
+    number.value = Number(strengthWidget?.value ?? 1).toFixed(2);
 
     const writeStrength = (value) => {
-        const next = Math.max(Number(slider.min), Math.min(Number(slider.max), Number(value) || 0));
-        slider.value = String(next);
+        const parsed = Number(String(value ?? "").trim());
+        if (!Number.isFinite(parsed)) {
+            /* 非数字或清空：恢复成控件当前值，不能悄悄写成 0 把 LoRA 关掉。 */
+            const current = Number(strengthWidget?.value);
+            number.value = (Number.isFinite(current) ? current : 1).toFixed(2);
+            return;
+        }
+        const next = Math.max(strengthMin, Math.min(strengthMax, parsed));
         number.value = next.toFixed(2);
         if (strengthWidget) {
             strengthWidget.value = next;
@@ -356,20 +418,28 @@ function buildLoraRow(node, index, loraMeta, onChange = () => {}) {
         onChange();
     };
 
-    slider.addEventListener("input", () => writeStrength(slider.value));
-    slider.addEventListener("pointerdown", (event) => event.stopPropagation());
     number.addEventListener("change", () => writeStrength(number.value));
+    number.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            number.blur();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            const current = Number(strengthWidget?.value);
+            number.value = (Number.isFinite(current) ? current : 1).toFixed(2);
+            number.blur();
+        }
+    });
     number.addEventListener("pointerdown", (event) => event.stopPropagation());
 
     /* 启用状态与权重都要按控件当前值重算：载入工作流是在面板建好之后
        才把存档写进控件的，用构造时的快照会让重启后的槽位显示成未启用。 */
     function syncStrength() {
         if (!strengthWidget) return;
-        if (slider === document.activeElement || number === document.activeElement) return;
+        if (number === document.activeElement) return;
         const raw = Number(strengthWidget.value);
         const weight = Number.isFinite(raw) ? raw : 1;
-        if (Math.abs(Number(slider.value) - weight) < 1e-6) return;
-        slider.value = String(weight);
+        if (Math.abs(Number(number.value) - weight) < 1e-6) return;
         number.value = weight.toFixed(2);
     }
 
@@ -418,9 +488,9 @@ function buildLoraRow(node, index, loraMeta, onChange = () => {}) {
         }
     }
 
-    nameLine.append(select.element, preview);
-    strengthLine.append(slider, number);
-    body.append(nameLine, strengthLine);
+    /* 单行布局：LoRA 下拉 → 权重输入框 → 开关，全部在同一水平线上。 */
+    nameLine.append(select.element, preview, number);
+    body.append(nameLine);
     row.append(badge, body, toggle);
     syncRow();
 
@@ -438,12 +508,49 @@ function buildBridgeSection(node, onChange = () => {}) {
     if (!adapterWidget) return null;
 
     const section = el("div", "a3-section");
-    const head = el("div", "a3-section-head");
+    const head = el("div", "a3-section-head a3-section-head--toggle");
     const title = el("span", "a3-section-title");
     title.append(el("span", "a3-dot"), document.createTextNode("语义桥 · 动作逻辑"));
     const badge = el("span", "a3-badge", "关闭");
-    head.append(title, el("span", "a3-spacer"), badge);
-    section.append(head);
+
+    /* 折叠开关：关闭时把下面所有设置项整段收起，打开才展开。
+       状态存进节点属性，随工作流一起保存。默认：语义桥已启用时展开。 */
+    const OPEN_PROP = "aicg3d_bridge_open";
+    const currentAdapter = String(adapterWidget.value ?? BRIDGE_OFF);
+    const storedOpen = node?.properties?.[OPEN_PROP];
+    let open = typeof storedOpen === "boolean"
+        ? storedOpen
+        : (!isNone(currentAdapter) && currentAdapter !== BRIDGE_OFF);
+    const body = el("div", "a3-bridge-body");
+
+    const collapseToggle = el("button", "a3-switch a3-bridge-toggle");
+    collapseToggle.type = "button";
+    collapseToggle.setAttribute("aria-label", "展开或收起语义桥设置");
+
+    function setOpen(next, notify = true) {
+        open = !!next;
+        if (node && (!node.properties || typeof node.properties !== "object")) node.properties = {};
+        if (node) node.properties[OPEN_PROP] = open;
+        body.hidden = !open;
+        section.classList.toggle("is-open", open);
+        collapseToggle.classList.toggle("is-on", open);
+        head.title = open ? "点击收起语义桥设置" : "点击展开语义桥设置";
+        // 初始构建时面板其余部分（LoRA 区等）还没就绪，不能触发刷新回调。
+        if (notify) onChange();
+    }
+
+    const handleToggleClick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(!open);
+    };
+    collapseToggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+    collapseToggle.addEventListener("click", handleToggleClick);
+    head.addEventListener("click", handleToggleClick);
+
+    head.append(title, el("span", "a3-spacer"), badge, collapseToggle);
+    section.append(head, body);
+    setOpen(open, false);
 
     const write = (widget, value) => {
         if (!widget) return;
@@ -469,16 +576,17 @@ function buildBridgeSection(node, onChange = () => {}) {
         recentKey: "semantic_bridge",
         onChange: (value) => {
             write(adapterWidget, value || BRIDGE_OFF);
+            if (!isNone(value) && String(value) !== BRIDGE_OFF) setOpen(true);
             sync();
             onChange();
         },
     });
     adapterField.append(adapterSelect.element);
     adapterRow.append(adapterField);
-    section.append(adapterRow);
+    body.append(adapterRow);
 
     const hint = el("div", "a3-hint");
-    section.append(hint);
+    body.append(hint);
 
     const alphaRow = el("div", "a3-row a3-row--wide");
     alphaRow.append(el("span", "a3-label", "强度 α"));
@@ -512,7 +620,7 @@ function buildBridgeSection(node, onChange = () => {}) {
     }
     alphaField.append(slider, number);
     alphaRow.append(alphaField);
-    section.append(alphaRow);
+    body.append(alphaRow);
 
     const makeComboRow = (label, widget, placeholder) => {
         const row = el("div", "a3-row a3-row--wide");
@@ -531,7 +639,7 @@ function buildBridgeSection(node, onChange = () => {}) {
         });
         field.append(select.element);
         row.append(field);
-        section.append(row);
+        body.append(row);
         return { row, select };
     };
 
@@ -570,7 +678,9 @@ function buildBridgeSection(node, onChange = () => {}) {
 }
 
 function buildPanel(node) {
-    const panel = el("div", "a3-panel");
+    const SLOT_COUNT = layoutOf(node).slotCount;
+    // a3-loader-panel：节点被拖得比内容矮时允许面板内部滚动，不把内容挤出节点外。
+    const panel = el("div", "a3-panel a3-loader-panel");
     panel.addEventListener("pointerdown", (event) => event.stopPropagation());
     panel.addEventListener("wheel", (event) => {
         if (event.target?.closest?.(".a3-menu")) return;
@@ -709,6 +819,9 @@ function buildPanel(node) {
     const bridge = buildBridgeSection(node, () => {
         updateSummary();
         refreshLayout(node);
+        /* 展开 / 收起会直接改变内容高度：收起的部分让节点跟着缩回来，
+           但只缩「内容自己变矮的那一截」，用户手动拉高的空间不动。 */
+        fitLoaderNode(node, { allowShrink: true });
     });
     if (bridge) panel.append(bridge.section);
 
@@ -761,7 +874,8 @@ function buildPanel(node) {
         updateFoot();
         updateSummary();
         refreshLayout(node);
-        resize(node);
+        /* 加行 / 减行都是用户主动操作：增行时补高，减行时把多出来的那截收回来。 */
+        fitLoaderNode(node, { allowShrink: true });
     }
 
     /* ---- 汇总 ---- */
@@ -861,6 +975,8 @@ function measurePanelContentHeight(panel) {
 const LOADER_WIDGET_MIN_HEIGHT = 180;
 /* 自动适配最多补三次（每次只补不足的部分），避免任何形式的来回拉扯。 */
 const LOADER_FIT_MAX_PASSES = 3;
+/* 节点（标题栏 + 面板）收缩时的硬下限，避免任何异常值把节点缩没。 */
+const LOADER_NODE_MIN_HEIGHT = 60;
 
 /* 画布缩放：节点 size 是画布坐标，DOM 量出来的是屏幕像素，换算必须除以缩放比。 */
 function loaderCanvasScale() {
@@ -882,11 +998,12 @@ function loaderIsInteracting() {
     return since > 0 && Date.now() - since < LOADER_RESIZE_COOLDOWN_MS;
 }
 
-function resize(node, attempt = 0) {
+function resize(node, attempt = 0, options = null) {
     const panel = node?.__a3LoaderPanel;
     if (!panel || !panel.isConnected) return 0;
     const contentHeight = measurePanelContentHeight(panel);
     if (contentHeight <= 1) return 0;
+    const previousContentHeight = Number(node.__a3LoaderContentHeight || 0);
     node.__a3LoaderContentHeight = contentHeight;
     if (node.__a3LoaderSizing || loaderIsInteracting()) return contentHeight;
     const visible = panel.getBoundingClientRect().height;
@@ -894,18 +1011,35 @@ function resize(node, attempt = 0) {
     const sizeWidth = Number(node.size?.[0]);
     const sizeHeight = Number(node.size?.[1]);
     if (!Number.isFinite(sizeWidth) || !Number.isFinite(sizeHeight)) return contentHeight;
+    /* 屏幕像素 ÷ 缩放比 = 画布单位。 */
+    const cssHeight = panel.offsetHeight || 0;
+    const ratio = cssHeight > 0 ? visible / cssHeight : loaderCanvasScale();
+    const scale = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
     if (deficit <= 2) {
+        /* 收缩只发生在用户主动收起语义桥 / 减 LoRA 行之后（options.allowShrink），
+           且只收回「内容自己变矮的那一截」：内容比上次量到的小了多少、节点就最多缩多少，
+           越过内容高度或用户手动拉高的空间一律不动，也不做多趟递归。 */
+        const contentDrop = previousContentHeight > contentHeight ? previousContentHeight - contentHeight : 0;
+        const excess = visible - contentHeight;
+        const shrinkPx = options?.allowShrink === true && attempt === 0 ? Math.min(contentDrop, excess) : 0;
+        if (shrinkPx > 4) {
+            const shrink = Math.floor(shrinkPx / scale);
+            const height = Math.ceil(sizeHeight - shrink);
+            if (shrink >= 1 && height >= LOADER_NODE_MIN_HEIGHT) {
+                node.__a3LoaderSizing = true;
+                try {
+                    node.setSize?.([sizeWidth, height]);
+                } finally {
+                    node.__a3LoaderSizing = false;
+                }
+            }
+        }
         refreshLayout(node);
         return contentHeight;
     }
     if (attempt >= LOADER_FIT_MAX_PASSES) return contentHeight;
-    /* 屏幕像素缺口 ÷ 缩放比 = 画布单位，只补不足的部分；单次最多补 600 画布单位。 */
-    const cssHeight = panel.offsetHeight || 0;
-    const ratio = cssHeight > 0 ? visible / cssHeight : loaderCanvasScale();
-    const grow = Math.min(
-        600,
-        Math.ceil(deficit / (Number.isFinite(ratio) && ratio > 0 ? ratio : 1)) + 2,
-    );
+    /* 只补不足的部分；单次最多补 600 画布单位。 */
+    const grow = Math.min(600, Math.ceil(deficit / scale) + 2);
     /* 宽度保持用户当前宽度，不强行拉宽（面板本身能换行适配窄宽度）。 */
     const height = Math.ceil(sizeHeight + grow);
     node.__a3LoaderSizing = true;
@@ -917,10 +1051,20 @@ function resize(node, attempt = 0) {
     refreshLayout(node);
     if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => {
-            try { resize(node, attempt + 1); } catch (error) { console.error("[AICG3D]", error); }
+            try { resize(node, attempt + 1, options); } catch (error) { console.error("[AICG3D]", error); }
         });
     }
     return contentHeight;
+}
+
+/* 用户改了面板结构（折叠语义桥 / 增删 LoRA 行）后调用：下一帧再量一次，
+   避开「刚改完 DOM 还没排版」的时间点；allowShrink 只在用户主动操作时才会带。 */
+function fitLoaderNode(node, options = null) {
+    const run = () => {
+        try { resize(node, 0, options); } catch (error) { console.error("[AICG3D]", error); }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 16);
 }
 
 /* 面板刚挂载时可能还没进文档（量不到内容），这里带退避重试，量到就收工。 */
@@ -958,15 +1102,18 @@ function installLoaderNode(nodeType, nodeData) {
     if (!isOwnH3NodeData(nodeData)) return;
     if (nodeType.prototype.__a3LoaderInstalled) return;
     nodeType.prototype.__a3LoaderInstalled = true;
+    /* 以后端 INPUT_TYPES 的真实顺序为准推算槽位布局；推算失败才用历史常量兜底。 */
+    const layout = deriveLoaderLayout(nodeData) || FALLBACK_LOADER_LAYOUT;
 
     const hiddenNames = [...MODEL_WIDGETS, ...BRIDGE_WIDGETS];
-    for (let index = 1; index <= SLOT_COUNT; index += 1) {
+    for (let index = 1; index <= layout.slotCount; index += 1) {
         hiddenNames.push(`lora_${index}`, `lora_${index}_strength`);
     }
     autoHideWidgets(nodeType, hiddenNames);
 
     const setup = (node) => {
         if (!node || node.__a3LoaderSetup || typeof node.addDOMWidget !== "function") return;
+        node.__a3LoaderLayout = layout;
 
         // 载入 / 新建时先体检一次，把别人机器上的文件名换成本机可用的值，面板才能显示正确内容。
         try {
@@ -997,7 +1144,7 @@ function installLoaderNode(nodeType, nodeData) {
 
         const hidden = [];
         for (const name of MODEL_WIDGETS) hidden.push(widgetOf(node, name));
-        for (let index = 1; index <= SLOT_COUNT; index += 1) {
+        for (let index = 1; index <= layout.slotCount; index += 1) {
             hidden.push(widgetOf(node, `lora_${index}`), widgetOf(node, `lora_${index}_strength`));
         }
         for (const name of BRIDGE_WIDGETS) hidden.push(widgetOf(node, name));
@@ -1127,7 +1274,7 @@ app.registerExtension({
     setup() {
         ensureTheme();
         // 便于确认浏览器实际跑的是哪一版前端逻辑（改 js 后需 Ctrl+F5 才会更新）。
-        console.info("[AICG3D] 加载器面板 v1.1.38：新增语义桥（动作逻辑）分区，默认关闭");
+        console.info("[AICG3D] 加载器面板 v1.1.39：槽位布局按后端自动推算、LoRA 单行布局、语义桥可折叠、面板内滚动");
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         installLoaderNode(nodeType, nodeData);

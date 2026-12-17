@@ -3074,14 +3074,38 @@ def _lora_choices() -> list[str]:
     return [*names, *NONE_MODEL_DISPLAY_VALUES]
 
 
+def _lora_strength_value(raw: Any, default: float = 1.0) -> float:
+    """LoRA 权重缺省时与控件默认值一致（1.0）；只有显式写了 0 才按 0 处理。"""
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value != value:  # NaN
+        return default
+    return value
+
+
 def _apply_lora_stack(model: Any, stack: tuple[tuple[str, float], ...]) -> Any:
-    """按顺序叠加 LoRA。权重列表为空时原样返回。"""
+    """按顺序叠加 LoRA。权重列表为空时原样返回。
+
+    单条 LoRA 加载失败时抛出带槽位信息的 RuntimeError：原生 LoraLoader 的报错只给一串
+    张量/键名，用户没法从 9 个槽位里认出是哪一条 LoRA、也不好看懂下一步该怎么办。
+    """
     if model is None or not stack:
         return model
     loader = nodes.LoraLoaderModelOnly()
     patched = model
-    for name, strength in stack:
-        patched, = loader.load_lora_model_only(patched, name, strength)
+    for position, (name, strength) in enumerate(stack, start=1):
+        try:
+            patched, = loader.load_lora_model_only(patched, name, strength)
+        except Exception as exc:
+            raise RuntimeError(
+                f"[MiniMax H3 Aicg] 第 {position} 条 LoRA 加载失败：{name}（权重 {strength}）。"
+                "请确认该 LoRA 与当前 MiniMax H3 底模兼容、文件完整且不是其它模型系列的 LoRA。"
+                f"原始错误：{exc}"
+            ) from exc
     return patched
 
 
@@ -3382,10 +3406,11 @@ class MiniMaxH3Bundle:
         self._lock = threading.RLock()
 
     def _lora_signature(self) -> tuple[tuple[str, float], ...]:
+        # 权重为 0 的槽位等同停用：不加载文件，省掉一次几十 MB～几百 MB 的读取与补丁。
         return tuple(
             (str(name), round(float(strength), 4))
             for name, strength in self.loras or ()
-            if name and not _is_none_model(name)
+            if name and not _is_none_model(name) and abs(round(float(strength), 4)) > 0
         )
 
     def _with_loras(self, model: Any) -> Any:
@@ -4591,7 +4616,10 @@ class MiniMaxH3EasyLoader:
         audio_vae_obj, = nodes.VAELoader().load_vae(audio_vae)
         _validate_h3_vae_roles(video_vae_obj, audio_vae_obj, video_vae, audio_vae)
         loras = tuple(
-            (str(kwargs.get(f"lora_{index}") or NONE_MODEL), float(kwargs.get(f"lora_{index}_strength") or 0.0))
+            (
+                str(kwargs.get(f"lora_{index}") or NONE_MODEL),
+                _lora_strength_value(kwargs.get(f"lora_{index}_strength")),
+            )
             for index in range(1, LORA_SLOT_COUNT + 1)
         )
         accel_config = accel_lib.accel_config_from_mapping(kwargs)
